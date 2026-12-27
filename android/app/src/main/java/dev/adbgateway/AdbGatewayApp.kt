@@ -35,7 +35,7 @@ class AdbGatewayApp : Application() {
         auditLog = AuditLogStore()
         shizukuManager = ShizukuManager(this)
         deviceRegistry = DeviceRegistry(shizukuManager)
-        rpcDispatcher = DeviceRpcDispatcher(deviceRegistry, shizukuManager, configStore, auditLog)
+        rpcDispatcher = DeviceRpcDispatcher(deviceRegistry, shizukuManager, configStore, auditLog, this)
         wssClient = WssAgentClient(rpcDispatcher, shizukuManager, configStore, auditLog)
         lanMcpServer = LanMcpServer(this, rpcDispatcher, auditLog)
         pairingClient = PairingClient(wssClient.okHttpClient)

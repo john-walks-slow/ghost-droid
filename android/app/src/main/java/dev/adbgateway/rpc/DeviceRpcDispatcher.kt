@@ -1,11 +1,13 @@
 package dev.adbgateway.rpc
 
+import android.content.Context
 import android.os.Build
 import android.util.Base64
 import dev.adbgateway.BuildConfig
 import dev.adbgateway.aci.AciEngine
 import dev.adbgateway.aci.ActRequest
 import dev.adbgateway.adb.DeviceRegistry
+import dev.adbgateway.capabilities.CapabilitiesProvider
 import dev.adbgateway.config.GatewayConfigStore
 import dev.adbgateway.log.AuditLogStore
 import dev.adbgateway.shizuku.ShizukuManager
@@ -29,20 +31,35 @@ import kotlinx.serialization.json.putJsonObject
 
 /**
  * Shared RPC dispatcher executed by both Reverse WSS (Hub) and on-device LAN Direct (/mcp).
- * Implements the 9 GhostDroid ACI tools plus legacy Hub v0.3 aliases.
+ * Implements capability-gated GhostDroid ACI, system, and bridge tools plus legacy Hub v0.3 aliases.
  */
 class DeviceRpcDispatcher(
     private val registry: DeviceRegistry,
     private val shizuku: ShizukuManager,
     private val configStore: GatewayConfigStore,
-    private val auditLog: AuditLogStore
+    private val auditLog: AuditLogStore,
+    private val context: Context
 ) {
     private val aci = AciEngine(registry)
+    private val capabilitiesProvider = CapabilitiesProvider(context.applicationContext ?: context, shizuku)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private val mutatingTools = setOf("act", "type", "key", "launch")
 
+    @Suppress("DEPRECATION")
     suspend fun dispatch(method: String, params: JsonObject): JsonElement {
+        val cfg = configStore.config.value
+        val requiredCap = cfg.capabilities.capabilityForTool(method)
+        if (requiredCap != null && !cfg.capabilities.isEnabled(requiredCap)) {
+            auditLog.add("CAP", "Blocked '$method': capability ${requiredCap.name} disabled", isError = true)
+            return buildJsonObject {
+                put("ok", false)
+                put("error", "CAPABILITY_DISABLED")
+                put("capability", requiredCap.name)
+                put("message", "Capability '${requiredCap.displayName}' is currently disabled in GhostDroid settings.")
+            }
+        }
+
         if (method in mutatingTools && shizuku.humanTakeover.value) {
             auditLog.add("TAKEOVER", "Blocked '$method': human takeover active")
             return buildJsonObject {
@@ -52,7 +69,7 @@ class DeviceRpcDispatcher(
             }
         }
 
-        val policy = configStore.config.value.guardrailPolicy
+        val policy = cfg.guardrailPolicy
 
         return when (method) {
             "observe" -> {
@@ -199,6 +216,51 @@ class DeviceRpcDispatcher(
 
             "device_info" -> handleDeviceInfo()
 
+            "app_functions_list" -> {
+                val pkg = params["packageFilter"]?.jsonPrimitive?.contentOrNull
+                    ?: params["package"]?.jsonPrimitive?.contentOrNull
+                auditLog.add("APPFN", "list ${pkg ?: "*"}")
+                capabilitiesProvider.listAppFunctions(pkg)
+            }
+
+            "app_functions_call" -> {
+                val pkg = params["packageName"]?.jsonPrimitive?.contentOrNull
+                    ?: params["package"]?.jsonPrimitive?.contentOrNull
+                    ?: error("Missing packageName")
+                val fnId = params["functionId"]?.jsonPrimitive?.contentOrNull
+                    ?: params["function"]?.jsonPrimitive?.contentOrNull
+                    ?: error("Missing functionId")
+                val paramsJson = params["paramsJson"]?.jsonPrimitive?.contentOrNull
+                    ?: params["parameters"]?.toString()
+                auditLog.add("APPFN", "call $pkg#$fnId")
+                capabilitiesProvider.callAppFunction(pkg, fnId, paramsJson)
+            }
+
+            "notifications_read" -> {
+                val limit = params["limit"]?.jsonPrimitive?.intOrNull ?: 15
+                auditLog.add("NOTIF", "read limit=$limit")
+                capabilitiesProvider.readNotifications(limit)
+            }
+
+            "clipboard" -> {
+                val action = params["action"]?.jsonPrimitive?.contentOrNull ?: "get"
+                val text = params["text"]?.jsonPrimitive?.contentOrNull
+                auditLog.add("CLIP", "action=$action")
+                capabilitiesProvider.handleClipboard(action, text)
+            }
+
+            "location_get" -> {
+                auditLog.add("LOC", "get snapshot")
+                capabilitiesProvider.getLocationSnapshot()
+            }
+
+            "sensors_read" -> {
+                val sensorType = params["sensorType"]?.jsonPrimitive?.contentOrNull
+                    ?: params["type"]?.jsonPrimitive?.contentOrNull
+                auditLog.add("SENSOR", "read ${sensorType ?: "all"}")
+                capabilitiesProvider.readSensorsSnapshot(sensorType)
+            }
+
             // Legacy v0.3 aliases for existing Hub compatibility
             "screenshot" -> handleScreenshot(params)
             "push_file" -> handlePushFile(params)
@@ -312,77 +374,113 @@ class DeviceRpcDispatcher(
         }
     }
 
-    fun listMcpToolDefinitions(): JsonArray = buildJsonArray {
-        add(toolDef("observe", "Capture UI tree and optional annotated Set-of-Mark screenshot of the target display.") {
-            putJsonObject("display") { put("type", "string"); put("description", "main or virtual (default: virtual)") }
-            putJsonObject("displayId") { put("type", "integer") }
-            putJsonObject("includeScreenshot") { put("type", "boolean") }
-            putJsonObject("annotateSom") { put("type", "boolean") }
-            putJsonObject("quality") { put("type", "integer") }
-            putJsonObject("maxWidth") { put("type", "integer") }
-            putJsonObject("format") { put("type", "string") }
-            putJsonObject("ifNoneMatch") { put("type", "string") }
-        })
-        add(toolDef("act", "Perform a UI action (tap, tap_id, long_press, swipe, text, type_into, keyevent, open_app, open_uri, wait_for_element, scroll_to_text).") {
-            putJsonObject("type") { put("type", "string"); put("description", "Action type") }
-            putJsonObject("display") { put("type", "string") }
-            putJsonObject("displayId") { put("type", "integer") }
-            putJsonObject("snapshotId") { put("type", "string") }
-            putJsonObject("elementId") { put("type", "integer") }
-            putJsonObject("x") { put("type", "integer") }
-            putJsonObject("y") { put("type", "integer") }
-            putJsonObject("x1") { put("type", "integer") }
-            putJsonObject("y1") { put("type", "integer") }
-            putJsonObject("x2") { put("type", "integer") }
-            putJsonObject("y2") { put("type", "integer") }
-            putJsonObject("text") { put("type", "string") }
-            putJsonObject("keycode") { put("type", "string") }
-            putJsonObject("packageName") { put("type", "string") }
-            putJsonObject("uri") { put("type", "string") }
-            putJsonObject("confirmed") { put("type", "boolean") }
-        })
-        add(toolDef("type", "Type text (ASCII or Unicode/CJK via ADBKeyboard) into the focused or targeted element.") {
-            putJsonObject("text") { put("type", "string") }
-            putJsonObject("display") { put("type", "string") }
-            putJsonObject("displayId") { put("type", "integer") }
-            putJsonObject("elementId") { put("type", "integer") }
-            putJsonObject("x") { put("type", "integer") }
-            putJsonObject("y") { put("type", "integer") }
-            putJsonObject("clearFirst") { put("type", "boolean") }
-            putJsonObject("submit") { put("type", "boolean") }
-        })
-        add(toolDef("key", "Send an Android keyevent to the target display.") {
-            putJsonObject("keycode") { put("type", "string") }
-            putJsonObject("display") { put("type", "string") }
-            putJsonObject("displayId") { put("type", "integer") }
-        })
-        add(toolDef("launch", "Launch an Android app by packageName or open a URI/deep link on the target display.") {
-            putJsonObject("packageName") { put("type", "string") }
-            putJsonObject("activity") { put("type", "string") }
-            putJsonObject("uri") { put("type", "string") }
-            putJsonObject("display") { put("type", "string") }
-            putJsonObject("displayId") { put("type", "integer") }
-        })
-        add(toolDef("shell", "Execute a shell command via Shizuku (UID 2000).") {
-            putJsonObject("command") { put("type", "string") }
-            putJsonObject("timeoutMs") { put("type", "integer") }
-            putJsonObject("confirmed") { put("type", "boolean") }
-        })
-        add(toolDef("display", "Manage off-screen virtual displays (create, list, destroy).") {
-            putJsonObject("action") { put("type", "string"); put("description", "create | list | destroy") }
-            putJsonObject("displayId") { put("type", "integer") }
-            putJsonObject("name") { put("type", "string") }
-            putJsonObject("width") { put("type", "integer") }
-            putJsonObject("height") { put("type", "integer") }
-            putJsonObject("densityDpi") { put("type", "integer") }
-        })
-        add(toolDef("file_transfer", "Push or pull files on the Android device (push, pull).") {
-            putJsonObject("action") { put("type", "string"); put("description", "push | pull") }
-            putJsonObject("remotePath") { put("type", "string") }
-            putJsonObject("dataBase64") { put("type", "string") }
-            putJsonObject("install") { put("type", "boolean") }
-        })
-        add(toolDef("device_info", "Get Android device metadata, Shizuku status, human takeover state, and virtual displays.") {})
+    fun listMcpToolDefinitions(): JsonArray {
+        val caps = configStore.config.value.capabilities
+        fun isToolExposed(toolName: String): Boolean {
+            val cap = caps.capabilityForTool(toolName) ?: return true
+            return caps.isEnabled(cap) && cap.isAvailableOnDevice()
+        }
+
+        val allTools = listOf(
+            toolDef("observe", "Capture UI tree and optional annotated Set-of-Mark screenshot of the target display.") {
+                putJsonObject("display") { put("type", "string"); put("description", "main or virtual (default: virtual)") }
+                putJsonObject("displayId") { put("type", "integer") }
+                putJsonObject("includeScreenshot") { put("type", "boolean") }
+                putJsonObject("annotateSom") { put("type", "boolean") }
+                putJsonObject("quality") { put("type", "integer") }
+                putJsonObject("maxWidth") { put("type", "integer") }
+                putJsonObject("format") { put("type", "string") }
+                putJsonObject("ifNoneMatch") { put("type", "string") }
+            },
+            toolDef("act", "Perform a UI action (tap, tap_id, long_press, swipe, text, type_into, keyevent, open_app, open_uri, wait_for_element, scroll_to_text).") {
+                putJsonObject("type") { put("type", "string"); put("description", "Action type") }
+                putJsonObject("display") { put("type", "string") }
+                putJsonObject("displayId") { put("type", "integer") }
+                putJsonObject("snapshotId") { put("type", "string") }
+                putJsonObject("elementId") { put("type", "integer") }
+                putJsonObject("x") { put("type", "integer") }
+                putJsonObject("y") { put("type", "integer") }
+                putJsonObject("x1") { put("type", "integer") }
+                putJsonObject("y1") { put("type", "integer") }
+                putJsonObject("x2") { put("type", "integer") }
+                putJsonObject("y2") { put("type", "integer") }
+                putJsonObject("text") { put("type", "string") }
+                putJsonObject("keycode") { put("type", "string") }
+                putJsonObject("packageName") { put("type", "string") }
+                putJsonObject("uri") { put("type", "string") }
+                putJsonObject("confirmed") { put("type", "boolean") }
+            },
+            toolDef("type", "Type text (ASCII or Unicode/CJK via ADBKeyboard) into the focused or targeted element.") {
+                putJsonObject("text") { put("type", "string") }
+                putJsonObject("display") { put("type", "string") }
+                putJsonObject("displayId") { put("type", "integer") }
+                putJsonObject("elementId") { put("type", "integer") }
+                putJsonObject("x") { put("type", "integer") }
+                putJsonObject("y") { put("type", "integer") }
+                putJsonObject("clearFirst") { put("type", "boolean") }
+                putJsonObject("submit") { put("type", "boolean") }
+            },
+            toolDef("key", "Send an Android keyevent to the target display.") {
+                putJsonObject("keycode") { put("type", "string") }
+                putJsonObject("display") { put("type", "string") }
+                putJsonObject("displayId") { put("type", "integer") }
+            },
+            toolDef("launch", "Launch an Android app by packageName or open a URI/deep link on the target display.") {
+                putJsonObject("packageName") { put("type", "string") }
+                putJsonObject("activity") { put("type", "string") }
+                putJsonObject("uri") { put("type", "string") }
+                putJsonObject("display") { put("type", "string") }
+                putJsonObject("displayId") { put("type", "integer") }
+            },
+            toolDef("shell", "Execute a shell command via Shizuku (UID 2000).") {
+                putJsonObject("command") { put("type", "string") }
+                putJsonObject("timeoutMs") { put("type", "integer") }
+                putJsonObject("confirmed") { put("type", "boolean") }
+            },
+            toolDef("display", "Manage off-screen virtual displays (create, list, destroy).") {
+                putJsonObject("action") { put("type", "string"); put("description", "create | list | destroy") }
+                putJsonObject("displayId") { put("type", "integer") }
+                putJsonObject("name") { put("type", "string") }
+                putJsonObject("width") { put("type", "integer") }
+                putJsonObject("height") { put("type", "integer") }
+                putJsonObject("densityDpi") { put("type", "integer") }
+            },
+            toolDef("file_transfer", "Push or pull files on the Android device (push, pull).") {
+                putJsonObject("action") { put("type", "string"); put("description", "push | pull") }
+                putJsonObject("remotePath") { put("type", "string") }
+                putJsonObject("dataBase64") { put("type", "string") }
+                putJsonObject("install") { put("type", "boolean") }
+            },
+            toolDef("device_info", "Get Android device metadata, Shizuku status, human takeover state, and virtual displays.") {},
+            toolDef("app_functions_list", "List discoverable Android 16+ AppFunctions across installed apps.") {
+                putJsonObject("packageFilter") { put("type", "string"); put("description", "Optional package name filter") }
+            },
+            toolDef("app_functions_call", "Execute an Android 16+ AppFunction exposed by a third-party app.") {
+                putJsonObject("packageName") { put("type", "string") }
+                putJsonObject("functionId") { put("type", "string") }
+                putJsonObject("paramsJson") { put("type", "string"); put("description", "Optional JSON parameters string") }
+            },
+            toolDef("notifications_read", "Read recent notification summaries via dumpsys notification.") {
+                putJsonObject("limit") { put("type", "integer"); put("description", "Max notifications to return (default: 15, max: 50)") }
+            },
+            toolDef("clipboard", "Read or write the device clipboard (get or set).") {
+                putJsonObject("action") { put("type", "string"); put("description", "get | set") }
+                putJsonObject("text") { put("type", "string"); put("description", "Text to write when action is set") }
+            },
+            toolDef("location_get", "Get a one-shot last-known location snapshot.") {},
+            toolDef("sensors_read", "List available hardware sensors and metadata on the device.") {
+                putJsonObject("sensorType") { put("type", "string"); put("description", "Optional filter by sensor name, string type, or numeric type") }
+            }
+        )
+
+        return buildJsonArray {
+            for (tool in allTools) {
+                val name = tool["name"]?.jsonPrimitive?.contentOrNull ?: continue
+                if (isToolExposed(name)) {
+                    add(tool)
+                }
+            }
+        }
     }
 
     private fun toolDef(
