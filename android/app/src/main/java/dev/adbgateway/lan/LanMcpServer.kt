@@ -156,6 +156,11 @@ class LanMcpServer(
         return Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), snippet)
     }
 
+    fun buildClaudeCodeCommand(cfg: GatewayConfig): String {
+        val url = status.value.mcpUrl.ifBlank { "http://<PHONE_IP>:${cfg.lanPort}/mcp" }
+        return "claude mcp add --transport http ghostdroid-${cfg.deviceName.ifBlank { "android" }} $url --header \"Authorization: Bearer ${cfg.lanToken}\""
+    }
+
     private suspend fun handleClient(socket: Socket) {
         socket.use { s ->
             runCatching {
@@ -248,8 +253,9 @@ class LanMcpServer(
                     }
                     putJsonObject("serverInfo") {
                         put("name", "ghostdroid-lan")
-                        put("version", "0.4.0")
+                        put("version", "0.5.1")
                     }
+                    put("instructions", MCP_INSTRUCTIONS)
                 }
                 jsonRpcResult(id, result)
             }
@@ -496,5 +502,7 @@ class LanMcpServer(
 
     companion object {
         private const val SERVICE_TYPE = "_ghostdroid._tcp."
+        const val MCP_INSTRUCTIONS =
+            "GhostDroid controls a real Android device via Shizuku (UID 2000). Follow a 3-tier strategy: (1) On Android 16+, check app_functions_list first and prefer app_functions_call for direct semantic actions; (2) Otherwise use off-screen virtual display by default (display='virtual') with observe + act/type/key/launch so the user's main screen stays undisturbed, even while locked; (3) Switch to display='main' only when observe reports secureSurface=true or the user explicitly asks. Error recovery: if a tool returns CAPABILITY_DISABLED, do not bypass via shell—tell the user which capability toggle to enable in GhostDroid Settings; if HUMAN_TAKEOVER_ACTIVE is returned, pause mutating actions until the user hands control back."
     }
 }

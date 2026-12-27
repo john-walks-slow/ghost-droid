@@ -4,7 +4,9 @@
  */
 import type { DeviceBridge, HubRuntimeConfig, JsonRpcRequest, JsonRpcResponse } from "./protocol.js";
 
-export const SERVER_INFO = { name: "adb-gateway-hub", version: "0.3.0" } as const;
+export const SERVER_INFO = { name: "ghostdroid-hub", version: "0.5.1" } as const;
+export const MCP_INSTRUCTIONS =
+  "GhostDroid controls a real Android device via Shizuku (UID 2000). Follow a 3-tier strategy: (1) On Android 16+, check app_functions_list first and prefer app_functions_call for direct semantic actions; (2) Otherwise use off-screen virtual display by default (display='virtual') with observe + act/type/key/launch so the user's main screen stays undisturbed, even while locked; (3) Switch to display='main' only when observe reports secureSurface=true or the user explicitly asks. Error recovery: if a tool returns CAPABILITY_DISABLED, do not bypass via shell—tell the user which capability toggle to enable in GhostDroid Settings; if HUMAN_TAKEOVER_ACTIVE is returned, pause mutating actions until the user hands control back.";
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
 export const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 
@@ -170,12 +172,8 @@ export const MCP_TOOLS = [
   },
 ] as const;
 
-export function buildAgentInstructions(runtime: HubRuntimeConfig): string {
-  const disp =
-    runtime.preferredDisplay === "virtual"
-      ? "Both virtual display and main display are supported. Default to display='virtual' (auto-creates/reuses an off-screen display without disturbing the user's screen), and switch to display='main' whenever an app requires the main display or returns secureSurface=true."
-      : "Both main display and virtual display are supported; default to display='main' unless background off-screen execution is desired.";
-  return `${disp} Active guardrail mode: ${runtime.guardrailMode}.`;
+export function buildAgentInstructions(_runtime: HubRuntimeConfig): string {
+  return MCP_INSTRUCTIONS;
 }
 
 function resolveConfirmed(args: Record<string, unknown>, runtime: HubRuntimeConfig): boolean {
