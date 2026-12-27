@@ -115,4 +115,27 @@ class ShizukuShellService : IShellService.Stub {
     override fun captureVirtualDisplayToFile(displayId: Int, outPath: String): String {
         return json.encodeToString(vdController.captureToFile(displayId, outPath))
     }
+
+    override fun attachMirrorSurface(displayId: Int, surface: android.view.Surface, width: Int, height: Int): Boolean {
+        return vdController.attachMirrorSurface(displayId, surface, width, height)
+    }
+
+    override fun detachMirrorSurface(displayId: Int) {
+        vdController.detachMirrorSurface(displayId)
+    }
+
+    override fun injectTouchEvent(
+        displayId: Int,
+        action: Int,
+        x: Float,
+        y: Float,
+        downTime: Long,
+        eventTime: Long
+    ): Boolean {
+        return vdController.injectTouchEvent(displayId, action, x, y, downTime, eventTime)
+    }
+
+    override fun injectKeyEvent(displayId: Int, keyCode: Int): Boolean {
+        return vdController.injectKeyEvent(displayId, keyCode)
+    }
 }

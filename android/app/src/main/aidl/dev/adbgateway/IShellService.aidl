@@ -1,5 +1,7 @@
 package dev.adbgateway;
 
+import android.view.Surface;
+
 interface IShellService {
     void destroy() = 16777114;
     String exec(String command, long timeoutMs) = 1;
@@ -11,4 +13,8 @@ interface IShellService {
     boolean destroyVirtualDisplay(int displayId) = 7;
     String listVirtualDisplays() = 8;
     String captureVirtualDisplayToFile(int displayId, String outPath) = 9;
+    boolean attachMirrorSurface(int displayId, in Surface surface, int width, int height) = 10;
+    void detachMirrorSurface(int displayId) = 11;
+    boolean injectTouchEvent(int displayId, int action, float x, float y, long downTime, long eventTime) = 12;
+    boolean injectKeyEvent(int displayId, int keyCode) = 13;
 }
