@@ -1,0 +1,400 @@
+package dev.adbgateway.rpc
+
+import android.os.Build
+import android.util.Base64
+import dev.adbgateway.BuildConfig
+import dev.adbgateway.aci.AciEngine
+import dev.adbgateway.aci.ActRequest
+import dev.adbgateway.adb.DeviceRegistry
+import dev.adbgateway.config.GatewayConfigStore
+import dev.adbgateway.log.AuditLogStore
+import dev.adbgateway.shizuku.ShizukuManager
+import dev.adbgateway.shizuku.ShizukuState
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+
+/**
+ * Shared RPC dispatcher executed by both Reverse WSS (Hub) and on-device LAN Direct (/mcp).
+ * Implements the 9 GhostDroid ACI tools plus legacy Hub v0.3 aliases.
+ */
+class DeviceRpcDispatcher(
+    private val registry: DeviceRegistry,
+    private val shizuku: ShizukuManager,
+    private val configStore: GatewayConfigStore,
+    private val auditLog: AuditLogStore
+) {
+    private val aci = AciEngine(registry)
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    private val mutatingTools = setOf("act", "type", "key", "launch")
+
+    suspend fun dispatch(method: String, params: JsonObject): JsonElement {
+        if (method in mutatingTools && shizuku.humanTakeover.value) {
+            auditLog.add("TAKEOVER", "Blocked '$method': human takeover active")
+            return buildJsonObject {
+                put("ok", false)
+                put("error", "HUMAN_TAKEOVER_ACTIVE")
+                put("message", "User is currently controlling the virtual display. Retry after takeover ends.")
+            }
+        }
+
+        val policy = configStore.config.value.guardrailPolicy
+
+        return when (method) {
+            "observe" -> {
+                val displayId = registry.resolveDisplayId(
+                    params["display"]?.jsonPrimitive?.contentOrNull,
+                    params["displayId"]?.jsonPrimitive?.intOrNull
+                )
+                auditLog.add("ACI", "observe d=$displayId")
+                val res = aci.observe(
+                    deviceId = "local",
+                    displayId = displayId,
+                    includeScreenshot = params["includeScreenshot"]?.jsonPrimitive?.booleanOrNull ?: true,
+                    annotateSom = params["annotateSom"]?.jsonPrimitive?.booleanOrNull ?: true,
+                    quality = params["quality"]?.jsonPrimitive?.intOrNull ?: 70,
+                    maxWidth = params["maxWidth"]?.jsonPrimitive?.intOrNull ?: 720,
+                    format = params["format"]?.jsonPrimitive?.contentOrNull ?: "webp",
+                    ifNoneMatch = params["ifNoneMatch"]?.jsonPrimitive?.contentOrNull
+                )
+                json.encodeToJsonElement(res)
+            }
+
+            "act" -> {
+                val displayId = registry.resolveDisplayId(
+                    params["display"]?.jsonPrimitive?.contentOrNull,
+                    params["displayId"]?.jsonPrimitive?.intOrNull
+                )
+                val typeValue = params["type"]?.jsonPrimitive?.contentOrNull
+                    ?: params["action"]?.jsonPrimitive?.contentOrNull
+                    ?: error("Missing act type")
+                val normalized = buildJsonObject {
+                    params.forEach { (k, v) -> put(k, v) }
+                    put("type", typeValue)
+                    put("displayId", displayId)
+                }
+                val req = json.decodeFromJsonElement(ActRequest.serializer(), normalized)
+                    .copy(displayId = displayId)
+                auditLog.add("ACI", "act ${req.type} d=$displayId")
+                val res = aci.act("local", req, policy)
+                json.encodeToJsonElement(res)
+            }
+
+            "type" -> {
+                val displayId = registry.resolveDisplayId(
+                    params["display"]?.jsonPrimitive?.contentOrNull,
+                    params["displayId"]?.jsonPrimitive?.intOrNull
+                )
+                val text = params["text"]?.jsonPrimitive?.contentOrNull ?: ""
+                val elementId = params["elementId"]?.jsonPrimitive?.intOrNull
+                val x = params["x"]?.jsonPrimitive?.intOrNull
+                val y = params["y"]?.jsonPrimitive?.intOrNull
+                val hasTarget = elementId != null || (x != null && y != null)
+                val req = ActRequest(
+                    type = if (hasTarget) "type_into" else "text",
+                    displayId = displayId,
+                    snapshotId = params["snapshotId"]?.jsonPrimitive?.contentOrNull,
+                    elementId = elementId,
+                    coordSpace = params["coordSpace"]?.jsonPrimitive?.contentOrNull ?: "device_px",
+                    x = x,
+                    y = y,
+                    text = text,
+                    clearFirst = params["clearFirst"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    submit = params["submit"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    settleMs = params["settleMs"]?.jsonPrimitive?.longOrNull ?: 400L,
+                    confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
+                )
+                auditLog.add("ACI", "type d=$displayId (${text.length} chars)")
+                val res = aci.act("local", req, policy)
+                json.encodeToJsonElement(res)
+            }
+
+            "key" -> {
+                val displayId = registry.resolveDisplayId(
+                    params["display"]?.jsonPrimitive?.contentOrNull,
+                    params["displayId"]?.jsonPrimitive?.intOrNull
+                )
+                val keycode = params["keycode"]?.jsonPrimitive?.contentOrNull
+                    ?: params["key"]?.jsonPrimitive?.contentOrNull
+                    ?: error("Missing keycode")
+                val req = ActRequest(
+                    type = "keyevent",
+                    displayId = displayId,
+                    keycode = keycode,
+                    settleMs = params["settleMs"]?.jsonPrimitive?.longOrNull ?: 300L,
+                    confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
+                )
+                auditLog.add("ACI", "key $keycode d=$displayId")
+                val res = aci.act("local", req, policy)
+                json.encodeToJsonElement(res)
+            }
+
+            "launch" -> {
+                val displayId = registry.resolveDisplayId(
+                    params["display"]?.jsonPrimitive?.contentOrNull,
+                    params["displayId"]?.jsonPrimitive?.intOrNull
+                )
+                val uri = params["uri"]?.jsonPrimitive?.contentOrNull
+                val pkg = params["packageName"]?.jsonPrimitive?.contentOrNull
+                    ?: params["package"]?.jsonPrimitive?.contentOrNull
+                val activity = params["activity"]?.jsonPrimitive?.contentOrNull
+                val req = if (!uri.isNullOrBlank()) {
+                    ActRequest(
+                        type = "open_uri",
+                        displayId = displayId,
+                        uri = uri,
+                        settleMs = params["settleMs"]?.jsonPrimitive?.longOrNull ?: 500L,
+                        confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
+                    )
+                } else {
+                    ActRequest(
+                        type = "open_app",
+                        displayId = displayId,
+                        packageName = pkg ?: error("Missing packageName or uri"),
+                        activity = activity,
+                        settleMs = params["settleMs"]?.jsonPrimitive?.longOrNull ?: 600L,
+                        confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
+                    )
+                }
+                auditLog.add("ACI", "launch ${uri ?: pkg} d=$displayId")
+                val res = aci.act("local", req, policy)
+                json.encodeToJsonElement(res)
+            }
+
+            "shell" -> {
+                val cmd = params["command"]?.jsonPrimitive?.contentOrNull ?: error("Missing command")
+                val timeoutMs = params["timeoutMs"]?.jsonPrimitive?.longOrNull ?: 30_000L
+                val confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
+                val guardrailMsg = aci.checkShellGuardrail(cmd, policy, confirmed)
+                if (guardrailMsg != null) {
+                    auditLog.add("GUARD", "Blocked shell: ${cmd.take(60)}", isError = true)
+                    return buildJsonObject {
+                        put("ok", false)
+                        put("error", "CONFIRMATION_REQUIRED")
+                        put("message", guardrailMsg)
+                    }
+                }
+                auditLog.add("SH", cmd.take(80))
+                val res = registry.shell("local", cmd, timeoutMs)
+                json.encodeToJsonElement(res)
+            }
+
+            "display", "virtual_display" -> handleDisplay(params)
+
+            "file_transfer" -> handleFileTransfer(params)
+
+            "device_info" -> handleDeviceInfo()
+
+            // Legacy v0.3 aliases for existing Hub compatibility
+            "screenshot" -> handleScreenshot(params)
+            "push_file" -> handlePushFile(params)
+            "pull_file" -> handlePullFile(params)
+            "keepalive_tune" -> {
+                val res = registry.tunePhantomProcessKiller()
+                auditLog.add("SYS", "keepalive_tune exit=${res.exitCode}")
+                json.encodeToJsonElement(res)
+            }
+
+            else -> error("Unknown RPC method: $method")
+        }
+    }
+
+    private suspend fun handleDisplay(params: JsonObject): JsonElement {
+        return when (params["action"]?.jsonPrimitive?.contentOrNull ?: "list") {
+            "create" -> {
+                val info = registry.createVirtualDisplay(
+                    deviceId = "local",
+                    name = params["name"]?.jsonPrimitive?.contentOrNull ?: "ai-agent-vd",
+                    width = params["width"]?.jsonPrimitive?.intOrNull ?: 1080,
+                    height = params["height"]?.jsonPrimitive?.intOrNull ?: 2400,
+                    densityDpi = params["densityDpi"]?.jsonPrimitive?.intOrNull ?: 420,
+                    systemDecorations = params["systemDecorations"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    destroyContentOnClose = true
+                )
+                auditLog.add("VD", "create #${info.displayId}")
+                json.encodeToJsonElement(info)
+            }
+            "list" -> {
+                val list = registry.listVirtualDisplays("local")
+                buildJsonObject { put("displays", json.encodeToJsonElement(list)) }
+            }
+            "destroy" -> {
+                val dId = params["displayId"]?.jsonPrimitive?.intOrNull ?: error("Missing displayId")
+                val ok = registry.destroyVirtualDisplay("local", dId)
+                auditLog.add("VD", "destroy #$dId -> $ok")
+                buildJsonObject { put("ok", ok); put("displayId", dId) }
+            }
+            else -> error("Unsupported display action")
+        }
+    }
+
+    private suspend fun handleFileTransfer(params: JsonObject): JsonElement {
+        return when (params["action"]?.jsonPrimitive?.contentOrNull?.lowercase()) {
+            "push" -> handlePushFile(params)
+            "pull" -> handlePullFile(params)
+            else -> error("Unsupported file_transfer action (expected 'push' or 'pull')")
+        }
+    }
+
+    private suspend fun handlePushFile(params: JsonObject): JsonElement {
+        val remotePath = params["remotePath"]?.jsonPrimitive?.contentOrNull ?: error("Missing remotePath")
+        val b64 = params["dataBase64"]?.jsonPrimitive?.contentOrNull ?: error("Missing dataBase64")
+        val install = params["install"]?.jsonPrimitive?.booleanOrNull ?: false
+        val bytes = Base64.decode(b64, Base64.DEFAULT)
+        auditLog.add("FILE", "push $remotePath (${bytes.size}B)")
+        val res = registry.pushFile("local", remotePath, bytes, install)
+        return json.encodeToJsonElement(res)
+    }
+
+    private suspend fun handlePullFile(params: JsonObject): JsonElement {
+        val remotePath = params["remotePath"]?.jsonPrimitive?.contentOrNull ?: error("Missing remotePath")
+        val bytes = registry.pullFile("local", remotePath)
+        auditLog.add("FILE", "pull $remotePath (${bytes.size}B)")
+        return buildJsonObject {
+            put("remotePath", remotePath)
+            put("size", bytes.size)
+            put("dataBase64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+        }
+    }
+
+    private suspend fun handleScreenshot(params: JsonObject): JsonElement {
+        val displayId = registry.resolveDisplayId(
+            params["display"]?.jsonPrimitive?.contentOrNull,
+            params["displayId"]?.jsonPrimitive?.intOrNull
+        )
+        val region = params["region"]?.jsonPrimitive?.contentOrNull
+            ?.split(",")?.mapNotNull { it.trim().toIntOrNull() }?.takeIf { it.size == 4 }
+        val (bytes, mime, secure) = registry.screenshot(
+            deviceId = "local",
+            displayId = displayId,
+            quality = params["quality"]?.jsonPrimitive?.intOrNull ?: 75,
+            maxWidth = params["maxWidth"]?.jsonPrimitive?.intOrNull ?: 1080,
+            format = params["format"]?.jsonPrimitive?.contentOrNull ?: "webp",
+            region = region
+        )
+        auditLog.add("CAP", "screenshot d=$displayId (${bytes.size / 1024}KB)")
+        return buildJsonObject {
+            put("displayId", displayId)
+            put("mimeType", mime)
+            put("secureSurface", secure)
+            put("dataBase64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+        }
+    }
+
+    private suspend fun handleDeviceInfo(): JsonElement {
+        val cfg = configStore.config.value
+        val displays = registry.listVirtualDisplays("local")
+        return buildJsonObject {
+            put("deviceName", cfg.deviceName)
+            put("manufacturer", Build.MANUFACTURER ?: "unknown")
+            put("model", Build.MODEL ?: "unknown")
+            put("androidVersion", Build.VERSION.RELEASE ?: "unknown")
+            put("sdkInt", Build.VERSION.SDK_INT)
+            put("appVersion", BuildConfig.VERSION_NAME)
+            put("shizukuConnected", shizuku.state.value == ShizukuState.CONNECTED)
+            put("humanTakeover", shizuku.humanTakeover.value)
+            put("activeVirtualDisplayId", registry.activeVirtualDisplayId.value)
+            put("virtualDisplays", json.encodeToJsonElement(displays))
+        }
+    }
+
+    fun listMcpToolDefinitions(): JsonArray = buildJsonArray {
+        add(toolDef("observe", "Capture UI tree and optional annotated Set-of-Mark screenshot of the target display.") {
+            putJsonObject("display") { put("type", "string"); put("description", "main or virtual (default: virtual)") }
+            putJsonObject("displayId") { put("type", "integer") }
+            putJsonObject("includeScreenshot") { put("type", "boolean") }
+            putJsonObject("annotateSom") { put("type", "boolean") }
+            putJsonObject("quality") { put("type", "integer") }
+            putJsonObject("maxWidth") { put("type", "integer") }
+            putJsonObject("format") { put("type", "string") }
+            putJsonObject("ifNoneMatch") { put("type", "string") }
+        })
+        add(toolDef("act", "Perform a UI action (tap, tap_id, long_press, swipe, text, type_into, keyevent, open_app, open_uri, wait_for_element, scroll_to_text).") {
+            putJsonObject("type") { put("type", "string"); put("description", "Action type") }
+            putJsonObject("display") { put("type", "string") }
+            putJsonObject("displayId") { put("type", "integer") }
+            putJsonObject("snapshotId") { put("type", "string") }
+            putJsonObject("elementId") { put("type", "integer") }
+            putJsonObject("x") { put("type", "integer") }
+            putJsonObject("y") { put("type", "integer") }
+            putJsonObject("x1") { put("type", "integer") }
+            putJsonObject("y1") { put("type", "integer") }
+            putJsonObject("x2") { put("type", "integer") }
+            putJsonObject("y2") { put("type", "integer") }
+            putJsonObject("text") { put("type", "string") }
+            putJsonObject("keycode") { put("type", "string") }
+            putJsonObject("packageName") { put("type", "string") }
+            putJsonObject("uri") { put("type", "string") }
+            putJsonObject("confirmed") { put("type", "boolean") }
+        })
+        add(toolDef("type", "Type text (ASCII or Unicode/CJK via ADBKeyboard) into the focused or targeted element.") {
+            putJsonObject("text") { put("type", "string") }
+            putJsonObject("display") { put("type", "string") }
+            putJsonObject("displayId") { put("type", "integer") }
+            putJsonObject("elementId") { put("type", "integer") }
+            putJsonObject("x") { put("type", "integer") }
+            putJsonObject("y") { put("type", "integer") }
+            putJsonObject("clearFirst") { put("type", "boolean") }
+            putJsonObject("submit") { put("type", "boolean") }
+        })
+        add(toolDef("key", "Send an Android keyevent to the target display.") {
+            putJsonObject("keycode") { put("type", "string") }
+            putJsonObject("display") { put("type", "string") }
+            putJsonObject("displayId") { put("type", "integer") }
+        })
+        add(toolDef("launch", "Launch an Android app by packageName or open a URI/deep link on the target display.") {
+            putJsonObject("packageName") { put("type", "string") }
+            putJsonObject("activity") { put("type", "string") }
+            putJsonObject("uri") { put("type", "string") }
+            putJsonObject("display") { put("type", "string") }
+            putJsonObject("displayId") { put("type", "integer") }
+        })
+        add(toolDef("shell", "Execute a shell command via Shizuku (UID 2000).") {
+            putJsonObject("command") { put("type", "string") }
+            putJsonObject("timeoutMs") { put("type", "integer") }
+            putJsonObject("confirmed") { put("type", "boolean") }
+        })
+        add(toolDef("display", "Manage off-screen virtual displays (create, list, destroy).") {
+            putJsonObject("action") { put("type", "string"); put("description", "create | list | destroy") }
+            putJsonObject("displayId") { put("type", "integer") }
+            putJsonObject("name") { put("type", "string") }
+            putJsonObject("width") { put("type", "integer") }
+            putJsonObject("height") { put("type", "integer") }
+            putJsonObject("densityDpi") { put("type", "integer") }
+        })
+        add(toolDef("file_transfer", "Push or pull files on the Android device (push, pull).") {
+            putJsonObject("action") { put("type", "string"); put("description", "push | pull") }
+            putJsonObject("remotePath") { put("type", "string") }
+            putJsonObject("dataBase64") { put("type", "string") }
+            putJsonObject("install") { put("type", "boolean") }
+        })
+        add(toolDef("device_info", "Get Android device metadata, Shizuku status, human takeover state, and virtual displays.") {})
+    }
+
+    private fun toolDef(
+        name: String,
+        description: String,
+        propsBuilder: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit
+    ): JsonObject = buildJsonObject {
+        put("name", name)
+        put("description", description)
+        putJsonObject("inputSchema") {
+            put("type", "object")
+            putJsonObject("properties", propsBuilder)
+        }
+    }
+}

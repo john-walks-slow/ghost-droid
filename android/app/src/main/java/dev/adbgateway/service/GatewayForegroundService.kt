@@ -43,7 +43,7 @@ class GatewayForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val notif = buildNotification("Connecting to Hub...")
+        val notif = buildNotification("Starting GhostDroid...")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {
@@ -60,7 +60,16 @@ class GatewayForegroundService : Service() {
 
         scope.launch(Dispatchers.IO) {
             app.shizukuManager.refreshState()
-            app.wssClient.start(cfg)
+            if (cfg.isRemoteConfigured()) {
+                app.wssClient.start(cfg)
+            } else {
+                app.wssClient.stop()
+            }
+            if (cfg.lanEnabled) {
+                app.lanMcpServer.start(cfg)
+            } else {
+                app.lanMcpServer.stop()
+            }
         }
         registerNetworkCallback()
 
@@ -68,9 +77,10 @@ class GatewayForegroundService : Service() {
             combine(
                 app.shizukuManager.state,
                 app.wssClient.state,
+                app.lanMcpServer.status,
                 app.configStore.config
-            ) { shizuku, wss, c ->
-                "${c.deviceName} · Shizuku: ${shizuku.name} · Hub: ${wss.name}"
+            ) { shizuku, wss, lan, c ->
+                "${c.deviceName} · Shizuku: ${shizuku.name} · Hub: ${wss.name} · LAN: ${lan.state.name}"
             }.collect { summary ->
                 val nm = getSystemService(NotificationManager::class.java)
                 nm.notify(NOTIFICATION_ID, buildNotification(summary))
@@ -82,6 +92,7 @@ class GatewayForegroundService : Service() {
         val app = AdbGatewayApp.instance
         unregisterNetworkCallback()
         runCatching { app.wssClient.stop() }
+        runCatching { app.lanMcpServer.stop() }
         _running.value = false
         app.auditLog.add("SYS", "Gateway stopped")
     }
@@ -113,7 +124,7 @@ class GatewayForegroundService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "ADB Gateway Service",
+            "GhostDroid Service",
             NotificationManager.IMPORTANCE_LOW
         )
         nm.createNotificationChannel(channel)
@@ -128,7 +139,7 @@ class GatewayForegroundService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_gateway)
-            .setContentTitle("ADB Gateway v0.3.0")
+            .setContentTitle("GhostDroid v0.4.0")
             .setContentText(statusText)
             .setOngoing(true)
             .setContentIntent(openIntent)

@@ -9,6 +9,12 @@ import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
 import kotlinx.serialization.Serializable
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.File
@@ -22,9 +28,9 @@ data class VirtualDisplayInfo(
     val width: Int,
     val height: Int,
     val densityDpi: Int,
-    val trusted: Boolean,
-    val imePolicyApplied: String,
-    val flagRung: Int,
+    val trusted: Boolean = false,
+    val imePolicyApplied: String = "default",
+    val flagRung: Int = -1,
     val warnings: List<String> = emptyList()
 )
 
@@ -40,7 +46,8 @@ private class ActiveVirtualDisplay(
     val info: VirtualDisplayInfo,
     val virtualDisplay: VirtualDisplay,
     val imageReader: ImageReader,
-    val prevImePolicy: Int?
+    val prevImePolicy: Int?,
+    @Volatile var isPreviewAttached: Boolean = false
 )
 
 /**
@@ -172,6 +179,97 @@ class VirtualDisplayController(private val context: Context?) {
     fun destroyAll() {
         active.keys.toList().forEach { destroy(it) }
         runCatching { handlerThread.quitSafely() }
+    }
+
+    fun attachMirrorSurface(displayId: Int, surface: Surface, width: Int, height: Int): Boolean {
+        val entry = active[displayId] ?: return false
+        if (!surface.isValid) return false
+        return runCatching {
+            entry.virtualDisplay.setSurface(surface)
+            entry.isPreviewAttached = true
+            true
+        }.getOrDefault(false)
+    }
+
+    fun detachMirrorSurface(displayId: Int) {
+        val entry = active[displayId] ?: return
+        runCatching {
+            entry.virtualDisplay.setSurface(entry.imageReader.surface)
+        }
+        entry.isPreviewAttached = false
+    }
+
+    fun injectTouchEvent(
+        displayId: Int,
+        action: Int,
+        x: Float,
+        y: Float,
+        downTime: Long,
+        eventTime: Long
+    ): Boolean {
+        val event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0)
+        return try {
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            setEventDisplayId(event, displayId)
+            injectInputEventCompat(event)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            event.recycle()
+        }
+    }
+
+    fun injectKeyEvent(displayId: Int, keyCode: Int): Boolean {
+        val now = SystemClock.uptimeMillis()
+        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0)
+        val up = KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0)
+        down.source = InputDevice.SOURCE_KEYBOARD
+        up.source = InputDevice.SOURCE_KEYBOARD
+        setEventDisplayId(down, displayId)
+        setEventDisplayId(up, displayId)
+        val injected = runCatching {
+            injectInputEventCompat(down) && injectInputEventCompat(up)
+        }.getOrDefault(false)
+        if (injected) return true
+        return runCatching {
+            val proc = ProcessBuilder("sh", "-c", "input -d $displayId keyevent $keyCode").start()
+            proc.waitFor() == 0
+        }.getOrDefault(false)
+    }
+
+    private fun setEventDisplayId(event: InputEvent, displayId: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                InputEvent::class.java
+                    .getMethod("setDisplayId", Int::class.javaPrimitiveType)
+                    .invoke(event, displayId)
+            }
+        }
+    }
+
+    private fun injectInputEventCompat(event: InputEvent): Boolean {
+        val globalInjected = runCatching {
+            val imgClass = Class.forName("android.hardware.input.InputManagerGlobal")
+            val img = imgClass.getMethod("getInstance").invoke(null) ?: return@runCatching false
+            val method = imgClass.getMethod(
+                "injectInputEvent",
+                InputEvent::class.java,
+                Int::class.javaPrimitiveType
+            )
+            method.invoke(img, event, 0) as? Boolean ?: false
+        }.getOrDefault(false)
+        if (globalInjected) return true
+
+        return runCatching {
+            val imClass = Class.forName("android.hardware.input.InputManager")
+            val im = imClass.getMethod("getInstance").invoke(null) ?: return@runCatching false
+            val method = imClass.getMethod(
+                "injectInputEvent",
+                InputEvent::class.java,
+                Int::class.javaPrimitiveType
+            )
+            method.invoke(im, event, 0) as? Boolean ?: false
+        }.getOrDefault(false)
     }
 
     fun captureToFile(displayId: Int, outPath: String): CaptureResult {

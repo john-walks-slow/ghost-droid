@@ -8,19 +8,27 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.security.SecureRandom
 
 @Serializable
 data class GatewayConfig(
     val hubWsUrl: String = "",
-    val deviceName: String = "phone",
+    val deviceName: String = "",
     val deviceToken: String = "",
     val autoStartOnBoot: Boolean = false,
-    val guardrailPolicy: String = "off" // off | standard | strict
+    val guardrailPolicy: String = "off", // off | standard | strict
+    val lanEnabled: Boolean = false,
+    val lanPort: Int = 8765,
+    val lanToken: String = "",
+    val onboardingCompleted: Boolean = false,
+    val defaultHubHttpUrl: String = "https://adb-gw.elsewhere.dpdns.org"
 ) {
-    fun isConfigured(): Boolean =
+    fun isRemoteConfigured(): Boolean =
         (hubWsUrl.startsWith("ws://") || hubWsUrl.startsWith("wss://")) &&
             deviceName.isNotBlank() &&
             deviceToken.isNotBlank()
+
+    fun isConfigured(): Boolean = isRemoteConfigured() || lanEnabled
 
     fun toPairingUri(): String =
         Uri.Builder()
@@ -35,21 +43,38 @@ data class GatewayConfig(
 }
 
 class GatewayConfigStore(context: Context) {
-    private val prefs = context.getSharedPreferences("adb_gateway_v3_cfg", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext ?: context
+    private val prefs = appContext.getSharedPreferences("adb_gateway_v3_cfg", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
+    private val secureRandom = SecureRandom()
 
     private val _config = MutableStateFlow(load())
     val config: StateFlow<GatewayConfig> = _config.asStateFlow()
 
+    private fun generateLanToken(): String {
+        val bytes = ByteArray(12)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
     private fun load(): GatewayConfig {
         val raw = prefs.getString("config_json", null)
-        return if (raw != null) {
+        val parsed = if (raw != null) {
             runCatching { json.decodeFromString<GatewayConfig>(raw) }.getOrElse { GatewayConfig() }
         } else {
-            val initial = GatewayConfig()
-            prefs.edit().putString("config_json", json.encodeToString(initial)).apply()
-            initial
+            GatewayConfig()
         }
+        var updated = parsed
+        if (updated.deviceName.isBlank()) {
+            updated = updated.copy(deviceName = DeviceNameResolver.resolveDefaultName(appContext))
+        }
+        if (updated.lanToken.isBlank()) {
+            updated = updated.copy(lanToken = generateLanToken())
+        }
+        if (raw == null || updated != parsed) {
+            prefs.edit().putString("config_json", json.encodeToString(updated)).apply()
+        }
+        return updated
     }
 
     fun save(updated: GatewayConfig) {
@@ -57,13 +82,29 @@ class GatewayConfigStore(context: Context) {
         _config.value = updated
     }
 
+    fun regenerateLanToken(): GatewayConfig {
+        val updated = _config.value.copy(lanToken = generateLanToken())
+        save(updated)
+        return updated
+    }
+
+    fun resetDefaultDeviceName(): GatewayConfig {
+        val updated = _config.value.copy(deviceName = DeviceNameResolver.resolveDefaultName(appContext))
+        save(updated)
+        return updated
+    }
+
     fun importFromPairingText(rawText: String): Result<GatewayConfig> {
         val trimmed = rawText.trim()
         if (trimmed.startsWith("{")) {
             return runCatching {
                 val parsed = json.decodeFromString<GatewayConfig>(trimmed)
-                save(parsed)
-                parsed
+                val normalized = parsed.copy(
+                    deviceName = parsed.deviceName.ifBlank { DeviceNameResolver.resolveDefaultName(appContext) },
+                    lanToken = parsed.lanToken.ifBlank { generateLanToken() }
+                )
+                save(normalized)
+                normalized
             }
         }
         return runCatching {
