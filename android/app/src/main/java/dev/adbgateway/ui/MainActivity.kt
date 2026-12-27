@@ -6,25 +6,24 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -36,28 +35,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.ui.onboarding.OnboardingScreen
 import dev.adbgateway.ui.screens.DisplayScreen
 import dev.adbgateway.ui.screens.HomeScreen
 import dev.adbgateway.ui.screens.SettingsScreen
 import dev.adbgateway.ui.theme.DisplayTabIcon
-import dev.adbgateway.ui.theme.GhostColors
-import dev.adbgateway.ui.theme.GhostShapes
 import dev.adbgateway.ui.theme.GhostTheme
 
 class MainActivity : ComponentActivity() {
     private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.parseColor("#0B0F17")),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.parseColor("#0B0F17"))
-        )
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -104,108 +94,45 @@ private fun GhostDroidRoot() {
 
     Crossfade(
         targetState = showOnboarding,
-        animationSpec = tween(260),
+        animationSpec = tween(240),
         label = "rootSwitch"
     ) { onboarding ->
         if (onboarding) {
-            Scaffold(
-                containerColor = GhostColors.SurfaceBase,
-                snackbarHost = {
-                    SnackbarHost(snackbarHostState) { data ->
-                        Snackbar(
-                            snackbarData = data,
-                            containerColor = GhostColors.SurfaceContainerHigh,
-                            contentColor = GhostColors.TextPrimary,
-                            shape = GhostShapes.Pill
-                        )
-                    }
+            OnboardingScreen(
+                snackbarHostState = snackbarHostState,
+                onCompleted = {
+                    forceOnboarding = false
+                    selectedTab = 0
                 }
-            ) { pad ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(GhostColors.SurfaceBase)
-                        .padding(pad)
-                ) {
-                    OnboardingScreen(
-                        snackbarHostState = snackbarHostState,
-                        onCompleted = {
-                            forceOnboarding = false
-                            selectedTab = 0
-                        }
-                    )
-                }
-            }
+            )
         } else {
             Scaffold(
-                containerColor = GhostColors.SurfaceBase,
-                snackbarHost = {
-                    SnackbarHost(snackbarHostState) { data ->
-                        Snackbar(
-                            snackbarData = data,
-                            containerColor = GhostColors.SurfaceContainerHigh,
-                            contentColor = GhostColors.TextPrimary,
-                            shape = GhostShapes.Pill
-                        )
-                    }
-                },
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                snackbarHost = { SnackbarHost(snackbarHostState) },
                 bottomBar = {
-                    NavigationBar(
-                        containerColor = GhostColors.SurfaceContainer,
-                        tonalElevation = 0.dp
-                    ) {
-                        val navColors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = GhostColors.Primary,
-                            selectedTextColor = GhostColors.Primary,
-                            unselectedIconColor = GhostColors.TextSecondary,
-                            unselectedTextColor = GhostColors.TextSecondary,
-                            indicatorColor = GhostColors.Primary.copy(alpha = 0.16f)
-                        )
-
+                    NavigationBar {
                         NavigationBarItem(
                             selected = selectedTab == 0,
                             onClick = { selectedTab = 0 },
                             icon = { Icon(Icons.Rounded.Home, contentDescription = "总览") },
-                            label = {
-                                Text(
-                                    text = "总览",
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Medium
-                                )
-                            },
-                            colors = navColors
+                            label = { Text("总览") }
                         )
 
                         NavigationBarItem(
                             selected = selectedTab == 1,
                             onClick = { selectedTab = 1 },
                             icon = {
-                                DisplayTabIcon(
-                                    color = if (selectedTab == 1) GhostColors.Primary else GhostColors.TextSecondary
-                                )
+                                DisplayTabIcon(color = LocalContentColor.current)
                             },
-                            label = {
-                                Text(
-                                    text = "虚拟屏",
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Medium
-                                )
-                            },
-                            colors = navColors
+                            label = { Text("虚拟屏") }
                         )
 
                         NavigationBarItem(
                             selected = selectedTab == 2,
                             onClick = { selectedTab = 2 },
                             icon = { Icon(Icons.Rounded.Settings, contentDescription = "设置") },
-                            label = {
-                                Text(
-                                    text = "设置",
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selectedTab == 2) FontWeight.Bold else FontWeight.Medium
-                                )
-                            },
-                            colors = navColors
+                            label = { Text("设置") }
                         )
                     }
                 }
@@ -213,18 +140,18 @@ private fun GhostDroidRoot() {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(GhostColors.SurfaceBase)
                         .padding(pad)
                 ) {
                     Crossfade(
                         targetState = selectedTab,
-                        animationSpec = tween(200),
+                        animationSpec = tween(180),
                         label = "tabSwitch"
                     ) { tab ->
                         when (tab) {
                             0 -> HomeScreen(
                                 snackbarHostState = snackbarHostState,
                                 onNavigateToDisplay = { selectedTab = 1 },
+                                onNavigateToCapabilities = { selectedTab = 2 },
                                 onNavigateToSettingsLogs = {
                                     autoExpandLogs = true
                                     selectedTab = 2
