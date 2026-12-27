@@ -67,14 +67,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import android.content.ClipboardManager
+import android.content.Context
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.config.CapabilityId
+import dev.adbgateway.config.ClientSnippetBuilder
+import dev.adbgateway.service.GatewayForegroundService
+import dev.adbgateway.ui.theme.CapabilityIcon
 import dev.adbgateway.ui.theme.GhostGroupDivider
 import dev.adbgateway.ui.theme.GhostShapes
-import dev.adbgateway.ui.theme.PairingCodeDialog
 import dev.adbgateway.ui.theme.SettingsGroupCard
 import dev.adbgateway.ui.theme.SettingsSectionHeader
 import dev.adbgateway.ui.theme.copyToClipboard
+import dev.adbgateway.ui.theme.ghostSuccessColor
+import dev.adbgateway.ui.theme.ghostWarningColor
+import dev.adbgateway.ws.WssState
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -110,13 +117,14 @@ fun SettingsScreen(
     var lanPortText by remember(cfg.lanPort) { mutableStateOf(cfg.lanPort.toString()) }
     var revealLanToken by remember { mutableStateOf(false) }
 
-    var showPairingDialog by remember { mutableStateOf(false) }
-    var pairingBusy by remember { mutableStateOf(false) }
-    var pairingError by remember { mutableStateOf<String?>(null) }
+    val wssState by app.wssClient.state.collectAsState()
+    val running by GatewayForegroundService.running.collectAsState()
 
     var expandAdvancedRemote by remember { mutableStateOf(false) }
     var hubWsUrl by remember(cfg.hubWsUrl) { mutableStateOf(cfg.hubWsUrl) }
     var deviceToken by remember(cfg.deviceToken) { mutableStateOf(cfg.deviceToken) }
+    var pasteFeedback by remember { mutableStateOf<String?>(null) }
+    var pasteIsError by remember { mutableStateOf(false) }
 
     var expandLogs by remember { mutableStateOf(false) }
     var pendingCapabilityPermission by remember { mutableStateOf<CapabilityId?>(null) }
@@ -180,12 +188,12 @@ fun SettingsScreen(
                         },
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                         leadingContent = {
-                            Icon(
-                                imageVector = if (cap.isHighRisk) Icons.Rounded.Warning else Icons.Rounded.Build,
-                                contentDescription = null,
+                            CapabilityIcon(
+                                capability = cap,
+                                enabled = checked,
                                 tint = when {
                                     !switchEnabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                                    cap.isHighRisk -> MaterialTheme.colorScheme.error
+                                    checked && cap.isHighRisk -> MaterialTheme.colorScheme.error
                                     checked -> MaterialTheme.colorScheme.primary
                                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                                 }
@@ -566,40 +574,87 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 4: 远程配对
-            SettingsSectionHeader("远程配对")
+            // Section 4: 远程中转（Hub）
+            SettingsSectionHeader("远程中转（Hub）")
             SettingsGroupCard {
+                val remoteConfigured = cfg.isRemoteConfigured()
+                val remoteStatusColor = when {
+                    !remoteConfigured -> MaterialTheme.colorScheme.onSurfaceVariant
+                    !cfg.remoteEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                    wssState == WssState.ONLINE -> ghostSuccessColor()
+                    wssState == WssState.CONNECTING -> ghostWarningColor()
+                    wssState == WssState.ERROR -> MaterialTheme.colorScheme.error
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                val remoteStatusText = when {
+                    !remoteConfigured -> "未配置 · 通过自建中转服务跨网连接"
+                    !cfg.remoteEnabled -> "已关闭 · ${cfg.hubWsUrl}"
+                    wssState == WssState.ONLINE -> "已连接 · ${cfg.hubWsUrl}"
+                    wssState == WssState.CONNECTING -> "连接中 · ${cfg.hubWsUrl}"
+                    wssState == WssState.ERROR -> "连接异常 · ${cfg.hubWsUrl}"
+                    else -> "已配置 · ${cfg.hubWsUrl}"
+                }
+
                 ListItem(
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     leadingContent = {
-                        Icon(imageVector = Icons.Rounded.Lock, contentDescription = null)
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = remoteStatusColor
+                        )
                     },
-                    headlineContent = { Text("远程 Hub") },
+                    headlineContent = { Text("启用远程中转") },
                     supportingContent = {
                         Text(
-                            text = if (cfg.isRemoteConfigured()) "已绑定：${cfg.hubWsUrl}" else "尚未绑定远程 Hub",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            text = remoteStatusText,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = if (remoteConfigured) FontFamily.Monospace else FontFamily.Default
+                            ),
+                            color = remoteStatusColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     },
                     trailingContent = {
-                        FilledTonalButton(
-                            onClick = {
-                                pairingError = null
-                                showPairingDialog = true
+                        Switch(
+                            checked = cfg.remoteEnabled && remoteConfigured,
+                            onCheckedChange = { wantEnabled ->
+                                if (wantEnabled && !remoteConfigured) {
+                                    expandAdvancedRemote = true
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("请先填写中转服务地址与设备接入密钥")
+                                    }
+                                } else if (wantEnabled) {
+                                    val updated = cfg.copy(remoteEnabled = true)
+                                    app.configStore.save(updated)
+                                    if (running) {
+                                        app.wssClient.start(updated)
+                                    } else {
+                                        GatewayForegroundService.start(ctx)
+                                    }
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("已开启远程中转")
+                                    }
+                                } else {
+                                    app.configStore.save(cfg.copy(remoteEnabled = false))
+                                    app.wssClient.stop()
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("已关闭远程中转")
+                                    }
+                                }
                             }
-                        ) {
-                            Text("配对码")
-                        }
+                        )
                     }
                 )
                 GhostGroupDivider()
                 ListItem(
                     modifier = Modifier.clickable { expandAdvancedRemote = !expandAdvancedRemote },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    headlineContent = { Text("手动配置 WS URL / Token") },
-                    supportingContent = { Text(if (expandAdvancedRemote) "点击收起" else "高级选项") },
+                    headlineContent = { Text("配置中转服务地址与密钥") },
+                    supportingContent = {
+                        Text(if (expandAdvancedRemote) "点击收起" else "支持粘贴 adbgw://pair 配置链接或手动填写")
+                    },
                     trailingContent = {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
@@ -614,47 +669,119 @@ fun SettingsScreen(
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        Text(
+                            text = "通过你部署在 Cloudflare 或 VPS 上的中转服务（Hub）转发，实现跨网控制与多设备聚合。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val text = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim().orEmpty()
+                                if (text.isBlank()) {
+                                    pasteIsError = true
+                                    pasteFeedback = "剪贴板为空"
+                                } else {
+                                    val parsed = runCatching { Uri.parse(text) }.getOrNull()
+                                    if (parsed != null && parsed.scheme == "adbgw" && parsed.host == "pair") {
+                                        val hub = parsed.getQueryParameter("hub")?.trim().orEmpty()
+                                        val token = parsed.getQueryParameter("token")?.trim().orEmpty()
+                                        val name = parsed.getQueryParameter("name")?.trim().orEmpty()
+                                        if (hub.isNotBlank()) hubWsUrl = hub
+                                        if (token.isNotBlank()) deviceToken = token
+                                        if (name.isNotBlank()) deviceName = name
+                                        if (hub.startsWith("ws://") || hub.startsWith("wss://")) {
+                                            pasteIsError = false
+                                            pasteFeedback = "已解析并填充配置链接"
+                                        } else {
+                                            pasteIsError = true
+                                            pasteFeedback = "链接缺少有效的 ws:// 或 wss:// 地址"
+                                        }
+                                    } else {
+                                        pasteIsError = true
+                                        pasteFeedback = "未检测到 adbgw://pair 配置链接"
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("从剪贴板粘贴配置链接")
+                        }
+                        if (!pasteFeedback.isNullOrBlank()) {
+                            Text(
+                                text = pasteFeedback.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (pasteIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                            )
+                        }
                         OutlinedTextField(
                             value = hubWsUrl,
                             onValueChange = { hubWsUrl = it },
-                            label = { Text("Hub WSS 地址") },
+                            label = { Text("中转服务地址 (wss://...)") },
+                            placeholder = { Text("wss://hub.example.com/agent/ws") },
                             singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
                             value = deviceToken,
                             onValueChange = { deviceToken = it },
-                            label = { Text("Device Token") },
+                            label = { Text("设备接入密钥 (DEVICE_ENROLL_TOKEN)") },
                             singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                             modifier = Modifier.fillMaxWidth()
                         )
+                        val manualValid =
+                            (hubWsUrl.trim().startsWith("ws://") || hubWsUrl.trim().startsWith("wss://")) &&
+                                deviceToken.trim().isNotBlank()
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Button(
                                 onClick = {
-                                    app.configStore.save(
-                                        cfg.copy(
-                                            hubWsUrl = hubWsUrl.trim(),
-                                            deviceToken = deviceToken.trim()
-                                        )
+                                    val updated = cfg.copy(
+                                        hubWsUrl = hubWsUrl.trim(),
+                                        deviceToken = deviceToken.trim(),
+                                        remoteEnabled = true
                                     )
-                                    scope.launch { snackbarHostState.showSnackbar("已保存远程 Hub 配置") }
+                                    app.configStore.save(updated)
+                                    if (running) {
+                                        app.wssClient.start(updated)
+                                    } else {
+                                        GatewayForegroundService.start(ctx)
+                                    }
+                                    scope.launch { snackbarHostState.showSnackbar("已保存并开启远程中转") }
                                 },
+                                enabled = manualValid,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("保存")
+                                Text("保存并开启")
                             }
-                            FilledTonalButton(
-                                onClick = {
-                                    copyToClipboard(ctx, "adbgw", cfg.toPairingUri())
-                                    scope.launch { snackbarHostState.showSnackbar("已复制配对 URI") }
+                            if (remoteConfigured) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        copyToClipboard(ctx, "adbgw", cfg.toPairingUri())
+                                        scope.launch { snackbarHostState.showSnackbar("已复制配置链接") }
+                                    }
+                                ) {
+                                    Text("复制链接")
                                 }
-                            ) {
-                                Text("复制 URI")
                             }
+                        }
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    ctx.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(ClientSnippetBuilder.DOCS_HUB_DEPLOY_URL))
+                                    )
+                                }.onFailure {
+                                    scope.launch { snackbarHostState.showSnackbar("无法打开浏览器") }
+                                }
+                            }
+                        ) {
+                            Text("如何部署中转服务 ↗")
                         }
                     }
                 }
@@ -739,51 +866,5 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(16.dp))
         }
-    }
-
-    if (showPairingDialog) {
-        PairingCodeDialog(
-            defaultHubHttpUrl = cfg.defaultHubHttpUrl,
-            defaultDeviceName = cfg.deviceName,
-            defaultWsUrl = cfg.hubWsUrl,
-            defaultDeviceToken = cfg.deviceToken,
-            busy = pairingBusy,
-            errorText = pairingError,
-            onDismiss = { if (!pairingBusy) showPairingDialog = false },
-            onRedeem = { hubHttpUrl, code, newDeviceName ->
-                pairingBusy = true
-                pairingError = null
-                scope.launch {
-                    app.pairingClient.redeemCode(hubHttpUrl, code, newDeviceName)
-                        .onSuccess { res ->
-                            app.configStore.save(
-                                cfg.copy(
-                                    hubWsUrl = res.wsUrl,
-                                    deviceToken = res.deviceToken,
-                                    deviceName = res.deviceName.ifBlank { cfg.deviceName }
-                                )
-                            )
-                            showPairingDialog = false
-                            snackbarHostState.showSnackbar("配对成功：${res.deviceName}")
-                        }
-                        .onFailure { err ->
-                            pairingError = err.message ?: "配对失败，请检查配对码"
-                        }
-                    pairingBusy = false
-                }
-            },
-            onSaveManual = { wsUrl, token, newDeviceName ->
-                val updated = cfg.copy(
-                    hubWsUrl = wsUrl.trim(),
-                    deviceToken = token.trim(),
-                    deviceName = newDeviceName.trim().ifBlank { cfg.deviceName }
-                )
-                app.configStore.save(updated)
-                showPairingDialog = false
-                scope.launch {
-                    snackbarHostState.showSnackbar("已保存远程 Hub 配置")
-                }
-            }
-        )
     }
 }
