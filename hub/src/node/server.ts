@@ -11,6 +11,18 @@ import http from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { handleMcpRpc, SERVER_INFO } from "../core/mcp.js";
 import {
+  PAIRING_TTL_SECONDS,
+  createPairingRecord,
+  formatPairingCode,
+  generatePairingCode,
+  isRateLimited,
+  isValidPairingCode,
+  normalizePairingCode,
+  recordFailedAttempt,
+  type PairingCodeRecord,
+  type PairingRateLimitRecord,
+} from "../core/pairing.js";
+import {
   buildPairingUri,
   type AgentInboundMessage,
   type DeviceBridge,
@@ -27,6 +39,7 @@ export interface NodeHubOptions {
   deviceEnrollToken: string;
   publicWsUrl?: string;
   runtime?: HubRuntimeConfig;
+  now?: () => number;
 }
 
 interface PendingRpc {
@@ -51,6 +64,8 @@ export class NodeHub implements DeviceBridge {
   private readonly agents = new Map<string, ConnectedAgent>();
   private readonly pending = new Map<string, PendingRpc>();
   private readonly sessions = new Set<string>();
+  private readonly pairingCodes = new Map<string, PairingCodeRecord>();
+  private readonly pairRateLimits = new Map<string, PairingRateLimitRecord>();
   public readonly server: http.Server;
   private readonly wss: WebSocketServer;
   private readonly opts: Required<Omit<NodeHubOptions, "publicWsUrl">> & { publicWsUrl?: string };
@@ -63,6 +78,7 @@ export class NodeHub implements DeviceBridge {
       deviceEnrollToken: options.deviceEnrollToken,
       publicWsUrl: options.publicWsUrl,
       runtime: options.runtime ?? { guardrailMode: "off", preferredDisplay: "virtual" },
+      now: options.now ?? (() => Date.now()),
     };
 
     this.server = http.createServer((req, res) => {
@@ -265,11 +281,133 @@ export class NodeHub implements DeviceBridge {
       this.sendJson(res, 200, {
         status: "ok",
         service: SERVER_INFO.name,
-        version: SERVER_INFO.version,
+        version: "0.4.0",
+        pairing_code_enabled: true,
         transport: "streamable-http",
         connectedDevices: this.agents.size,
         guardrailMode: this.opts.runtime.guardrailMode,
         preferredDisplay: this.opts.runtime.preferredDisplay,
+      });
+      return;
+    }
+
+    if (req.method === "POST" && path === "/pair/code") {
+      if (!this.checkBearer(req, res)) return;
+      const raw = await this.readBody(req);
+      let body: { device_name?: string } = {};
+      try {
+        body = raw ? (JSON.parse(raw) as typeof body) : {};
+      } catch {
+        this.sendJson(res, 400, { ok: false, error: "Invalid JSON" });
+        return;
+      }
+
+      const now = this.opts.now();
+      for (const [k, v] of this.pairingCodes) {
+        if (v.used || now > v.expiresAt) this.pairingCodes.delete(k);
+      }
+
+      let code = generatePairingCode((b) => crypto.randomFillSync(b));
+      for (let i = 0; i < 8 && this.pairingCodes.has(code); i++) {
+        code = generatePairingCode((b) => crypto.randomFillSync(b));
+      }
+      const record = createPairingRecord(
+        typeof body.device_name === "string" ? body.device_name : undefined,
+        now,
+        code
+      );
+      this.pairingCodes.set(record.code, record);
+
+      const host = req.headers.host ?? `${this.opts.host}:${this.opts.port}`;
+      const forwardedProto = req.headers["x-forwarded-proto"];
+      const proto =
+        (typeof forwardedProto === "string" ? forwardedProto.split(",")[0].trim() : "") ||
+        (this.opts.publicWsUrl?.startsWith("wss://") ? "https" : "http");
+      const origin = `${proto}://${host}`;
+      const wsUrl = this.opts.publicWsUrl || `${proto === "https" ? "wss" : "ws"}://${host}/agent/ws`;
+
+      this.sendJson(res, 200, {
+        ok: true,
+        code: record.code,
+        formatted_code: formatPairingCode(record.code),
+        expires_in: PAIRING_TTL_SECONDS,
+        hub_url: origin,
+        redeem_url: `${origin}/pair/redeem`,
+        ws_url: wsUrl,
+      });
+      return;
+    }
+
+    if (req.method === "POST" && path === "/pair/redeem") {
+      const now = this.opts.now();
+      const forwardedFor = req.headers["x-forwarded-for"];
+      const clientIp =
+        (typeof forwardedFor === "string" ? forwardedFor.split(",")[0].trim() : "") ||
+        req.socket.remoteAddress ||
+        "unknown";
+      const rlRecord = this.pairRateLimits.get(clientIp);
+      if (isRateLimited(rlRecord, now)) {
+        this.sendJson(res, 429, {
+          ok: false,
+          error: "Too many failed pairing attempts. Please try again later.",
+        });
+        return;
+      }
+
+      const raw = await this.readBody(req);
+      let body: { code?: string; device_name?: string } = {};
+      try {
+        body = raw ? (JSON.parse(raw) as typeof body) : {};
+      } catch {
+        this.pairRateLimits.set(clientIp, recordFailedAttempt(rlRecord, now));
+        this.sendJson(res, 400, { ok: false, error: "Invalid JSON" });
+        return;
+      }
+
+      const normalized = normalizePairingCode(typeof body.code === "string" ? body.code : "");
+      if (!isValidPairingCode(normalized)) {
+        this.pairRateLimits.set(clientIp, recordFailedAttempt(rlRecord, now));
+        this.sendJson(res, 400, { ok: false, error: "Invalid pairing code format" });
+        return;
+      }
+
+      const record = this.pairingCodes.get(normalized);
+      if (!record) {
+        this.pairRateLimits.set(clientIp, recordFailedAttempt(rlRecord, now));
+        this.sendJson(res, 404, { ok: false, error: "Invalid or unknown pairing code" });
+        return;
+      }
+      if (record.used) {
+        this.pairRateLimits.set(clientIp, recordFailedAttempt(rlRecord, now));
+        this.sendJson(res, 400, { ok: false, error: "Pairing code has already been used" });
+        return;
+      }
+      if (now > record.expiresAt) {
+        this.pairingCodes.delete(normalized);
+        this.pairRateLimits.set(clientIp, recordFailedAttempt(rlRecord, now));
+        this.sendJson(res, 400, { ok: false, error: "Pairing code has expired" });
+        return;
+      }
+
+      record.used = true;
+      const host = req.headers.host ?? `${this.opts.host}:${this.opts.port}`;
+      const forwardedProto = req.headers["x-forwarded-proto"];
+      const proto =
+        (typeof forwardedProto === "string" ? forwardedProto.split(",")[0].trim() : "") ||
+        (this.opts.publicWsUrl?.startsWith("wss://") ? "https" : "http");
+      const origin = `${proto}://${host}`;
+      const wsUrl = this.opts.publicWsUrl || `${proto === "https" ? "wss" : "ws"}://${host}/agent/ws`;
+      const resolvedName =
+        (typeof body.device_name === "string" ? body.device_name.trim() : "") ||
+        record.deviceName ||
+        "phone";
+
+      this.sendJson(res, 200, {
+        ok: true,
+        ws_url: wsUrl,
+        device_token: this.opts.deviceEnrollToken,
+        device_name: resolvedName,
+        hub_url: origin,
       });
       return;
     }

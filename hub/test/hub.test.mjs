@@ -1,7 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomFillSync } from "node:crypto";
 import { WebSocket } from "ws";
 import { NodeHub } from "../dist/node/server.js";
+import {
+  PAIRING_ALPHABET,
+  formatPairingCode,
+  generatePairingCode,
+  isValidPairingCode,
+  normalizePairingCode,
+} from "../dist/core/pairing.js";
 
 function connectMockDevice(wsUrl, deviceId, model, token) {
   return new Promise((resolve, reject) => {
@@ -78,6 +86,8 @@ test("v0.3 NodeHub: Reverse WSS multi-device auto-registration + Streamable HTTP
     // 1. Health shows 2 auto-registered devices
     const health = await (await fetch(`${baseUrl}/health`)).json();
     assert.equal(health.status, "ok");
+    assert.equal(health.version, "0.4.0");
+    assert.equal(health.pairing_code_enabled, true);
     assert.equal(health.connectedDevices, 2);
 
     // 2. Unauthorized MCP call -> 401
@@ -158,6 +168,159 @@ test("v0.3 NodeHub: Reverse WSS multi-device auto-registration + Streamable HTTP
   } finally {
     phoneWs.close();
     tabletWs.close();
+    await hub.close();
+  }
+});
+
+test("v0.4 Pairing helpers: Crockford Base32 generation, formatting, and normalization", () => {
+  assert.equal(PAIRING_ALPHABET.length, 32);
+  for (const excluded of ["I", "L", "O", "U"]) {
+    assert.equal(PAIRING_ALPHABET.includes(excluded), false, `Alphabet must exclude ${excluded}`);
+  }
+
+  for (let i = 0; i < 100; i++) {
+    const code = generatePairingCode((b) => randomFillSync(b));
+    assert.equal(code.length, 6);
+    assert.equal(isValidPairingCode(code), true);
+    const formatted = formatPairingCode(code);
+    assert.match(formatted, /^[0-9A-HJKMNP-TV-Z]{3}-[0-9A-HJKMNP-TV-Z]{3}$/);
+  }
+
+  assert.equal(normalizePairingCode("gh7-k2p"), "GH7K2P");
+  assert.equal(normalizePairingCode("  GH7 K2P  "), "GH7K2P");
+  assert.equal(normalizePairingCode("oOiIlL"), "001111");
+  assert.equal(normalizePairingCode("a0b-i1l"), "A0B111");
+  assert.equal(isValidPairingCode(normalizePairingCode("o0i-1l2")), true);
+  assert.equal(isValidPairingCode(normalizePairingCode("GH7-K2")), false);
+  assert.equal(isValidPairingCode(normalizePairingCode("GH7-K2U")), false);
+});
+
+test("v0.4 NodeHub: /pair/code & /pair/redeem auth, normalization, replay, expiry, invalid, rate limit", async () => {
+  let fakeNow = 1_700_000_000_000;
+  const hub = new NodeHub({
+    host: "127.0.0.1",
+    port: 0,
+    hubAuthToken: "hub-secret",
+    deviceEnrollToken: "dev-enroll-secret",
+    publicWsUrl: "wss://hub.example.com/agent/ws",
+    now: () => fakeNow,
+  });
+  const { port } = await hub.listen();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const authHeaders = { "Content-Type": "application/json", Authorization: "Bearer hub-secret" };
+  const jsonHeaders = { "Content-Type": "application/json" };
+
+  try {
+    // 1. Auth enforcement on POST /pair/code
+    const noAuth = await fetch(`${baseUrl}/pair/code`, { method: "POST", headers: jsonHeaders });
+    assert.equal(noAuth.status, 401);
+
+    const badAuth = await fetch(`${baseUrl}/pair/code`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer wrong" },
+    });
+    assert.equal(badAuth.status, 401);
+
+    // 2. Mint a short pairing code
+    const mintRes = await fetch(`${baseUrl}/pair/code`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ device_name: "pixel-9-pro" }),
+    });
+    assert.equal(mintRes.status, 200);
+    const mintJson = await mintRes.json();
+    assert.equal(mintJson.ok, true);
+    assert.equal(mintJson.code.length, 6);
+    assert.equal(mintJson.formatted_code, `${mintJson.code.slice(0, 3)}-${mintJson.code.slice(3)}`);
+    assert.equal(mintJson.expires_in, 300);
+    assert.equal(mintJson.ws_url, "wss://hub.example.com/agent/ws");
+    assert.ok(mintJson.redeem_url.endsWith("/pair/redeem"));
+
+    // 3. Valid redeem WITHOUT Authorization header, using lowercase + space + visually ambiguous chars
+    const mutatedCode = `${mintJson.code.slice(0, 3).toLowerCase()} ${mintJson.code.slice(3).toLowerCase()}`
+      .replace(/0/g, "o")
+      .replace(/1/g, "l");
+    const redeemRes = await fetch(`${baseUrl}/pair/redeem`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ code: mutatedCode }),
+    });
+    assert.equal(redeemRes.status, 200);
+    const redeemJson = await redeemRes.json();
+    assert.equal(redeemJson.ok, true);
+    assert.equal(redeemJson.device_token, "dev-enroll-secret");
+    assert.equal(redeemJson.device_name, "pixel-9-pro");
+    assert.equal(redeemJson.ws_url, "wss://hub.example.com/agent/ws");
+    assert.ok(redeemJson.hub_url);
+
+    // 4. Single-use replay rejection
+    const replayRes = await fetch(`${baseUrl}/pair/redeem`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ code: mintJson.formatted_code }),
+    });
+    assert.equal(replayRes.status, 400);
+    const replayJson = await replayRes.json();
+    assert.equal(replayJson.ok, false);
+
+    // 5. Expired code rejection (advance clock past 5 minutes)
+    const expMint = await (await fetch(`${baseUrl}/pair/code`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ device_name: "tablet" }),
+    })).json();
+    fakeNow += 300_001;
+    const expRes = await fetch(`${baseUrl}/pair/redeem`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ code: expMint.code }),
+    });
+    assert.equal(expRes.status, 400);
+    const expJson = await expRes.json();
+    assert.equal(expJson.ok, false);
+
+    // 6. Invalid format & unknown code rejection
+    const badFmtRes = await fetch(`${baseUrl}/pair/redeem`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ code: "BAD!" }),
+    });
+    assert.equal(badFmtRes.status, 400);
+    assert.equal((await badFmtRes.json()).ok, false);
+
+    const unknownRes = await fetch(`${baseUrl}/pair/redeem`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ code: "000-000" }),
+    });
+    assert.equal(unknownRes.status, 404);
+    assert.equal((await unknownRes.json()).ok, false);
+
+    // 7. Rate limit enforcement (20 failed attempts per IP/window)
+    for (let i = 0; i < 18; i++) {
+      const r = await fetch(`${baseUrl}/pair/redeem`, {
+        method: "POST",
+        headers: { ...jsonHeaders, "X-Forwarded-For": "203.0.113.10" },
+        body: JSON.stringify({ code: "000-000" }),
+      });
+      assert.equal(r.status, 404);
+    }
+    for (let i = 0; i < 2; i++) {
+      const r = await fetch(`${baseUrl}/pair/redeem`, {
+        method: "POST",
+        headers: { ...jsonHeaders, "X-Forwarded-For": "203.0.113.10" },
+        body: JSON.stringify({ code: "000-000" }),
+      });
+      assert.equal(r.status, 404);
+    }
+    const rlRes = await fetch(`${baseUrl}/pair/redeem`, {
+      method: "POST",
+      headers: { ...jsonHeaders, "X-Forwarded-For": "203.0.113.10" },
+      body: JSON.stringify({ code: "000-000" }),
+    });
+    assert.equal(rlRes.status, 429);
+    assert.equal((await rlRes.json()).ok, false);
+  } finally {
     await hub.close();
   }
 });

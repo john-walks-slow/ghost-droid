@@ -7,7 +7,13 @@ declare global {
     idFromName(name: string): DurableObjectId;
     get(id: DurableObjectId): DurableObjectStub;
   }
+  interface DurableObjectStorage {
+    get<T = unknown>(key: string): Promise<T | undefined>;
+    put<T = unknown>(key: string, value: T): Promise<void>;
+    delete(key: string): Promise<boolean>;
+  }
   interface DurableObjectState {
+    storage: DurableObjectStorage;
     acceptWebSocket(ws: WebSocket, tags?: string[]): void;
     getWebSockets(tag?: string): WebSocket[];
     setWebSocketAutoResponse(pair: WebSocketRequestResponsePair): void;
