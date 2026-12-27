@@ -266,7 +266,7 @@ private fun StepWelcome() {
         GhostGroupDivider()
         NumberedStepRow(
             number = "2",
-            text = "在主页开启「局域网直连（同 Wi-Fi）」或连接「远程 Hub（跨网络）」。"
+            text = "在主页选择「局域网直连（同 Wi-Fi 免服务器）」或「远程中转（通过自建中转服务 Hub 跨网连接与多设备聚合）」。"
         )
         GhostGroupDivider()
         NumberedStepRow(

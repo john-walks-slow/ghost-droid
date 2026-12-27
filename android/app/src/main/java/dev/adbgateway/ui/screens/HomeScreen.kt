@@ -1,17 +1,21 @@
 package dev.adbgateway.ui.screens
 
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -23,27 +27,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -63,21 +63,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.adbgateway.AdbGatewayApp
+import dev.adbgateway.config.ClientSnippetBuilder
+import dev.adbgateway.config.McpClientKind
 import dev.adbgateway.lan.LanState
 import dev.adbgateway.service.GatewayForegroundService
 import dev.adbgateway.shizuku.ShizukuState
 import dev.adbgateway.ui.theme.GhostGroupDivider
 import dev.adbgateway.ui.theme.GhostShapes
-import dev.adbgateway.ui.theme.PairingCodeDialog
 import dev.adbgateway.ui.theme.SettingsGroupCard
 import dev.adbgateway.ui.theme.SettingsSectionHeader
 import dev.adbgateway.ui.theme.copyToClipboard
+import dev.adbgateway.ui.theme.ghostSuccessColor
+import dev.adbgateway.ui.theme.ghostWarningColor
 import dev.adbgateway.ws.WssState
 import kotlinx.coroutines.launch
 
@@ -103,13 +109,18 @@ fun HomeScreen(
     val running by GatewayForegroundService.running.collectAsState()
     val logs by app.auditLog.entries.collectAsState()
 
-    var showPairingDialog by remember { mutableStateOf(false) }
-    var pairingBusy by remember { mutableStateOf(false) }
-    var pairingError by remember { mutableStateOf<String?>(null) }
-    var showRemoteMenu by remember { mutableStateOf(false) }
+    var showLanSheet by remember { mutableStateOf(false) }
     var showRemoteSheet by remember { mutableStateOf(false) }
+    var remoteSheetEditing by remember { mutableStateOf(false) }
+    var selectedLanClient by remember { mutableStateOf(McpClientKind.UNIVERSAL_JSON) }
+    var selectedRemoteClient by remember { mutableStateOf(McpClientKind.UNIVERSAL_JSON) }
 
     val shizukuReady = shizukuState == ShizukuState.CONNECTED
+    val remoteConfigured = cfg.isRemoteConfigured()
+    val remoteActive = cfg.remoteEnabled && remoteConfigured
+
+    val successColor = ghostSuccessColor()
+    val warningColor = ghostWarningColor()
 
     val heroContainerColor by animateColorAsState(
         targetValue = when {
@@ -132,14 +143,96 @@ fun HomeScreen(
         label = "ctaCornerMorph"
     )
 
+    val lanAddressLabel = remember(lanInfo.mcpUrl, cfg.lanEnabled, lanInfo.state, cfg.lanPort) {
+        if (cfg.lanEnabled && lanInfo.state == LanState.RUNNING && lanInfo.mcpUrl.isNotBlank()) {
+            runCatching {
+                val u = Uri.parse(lanInfo.mcpUrl)
+                val host = u.host.orEmpty()
+                val port = if (u.port > 0) u.port else cfg.lanPort
+                if (host.isNotBlank()) "$host:$port" else lanInfo.mcpUrl
+            }.getOrDefault(lanInfo.mcpUrl)
+        } else {
+            "同 Wi-Fi 直连"
+        }
+    }
+
     val remoteHost = remember(cfg.hubWsUrl) {
         runCatching { Uri.parse(cfg.hubWsUrl).host }.getOrNull()?.takeIf { it.isNotBlank() } ?: cfg.hubWsUrl
     }
-    val remoteStatusLabel = when (wssState) {
-        WssState.ONLINE -> "在线"
-        WssState.CONNECTING -> "重连中"
-        WssState.ERROR -> "异常"
-        WssState.STOPPED -> "未启动"
+
+    val lanStatusIcon: ImageVector?
+    val lanStatusText: String
+    val lanStatusColor: Color
+    when {
+        !cfg.lanEnabled -> {
+            lanStatusIcon = null
+            lanStatusText = "已关闭"
+            lanStatusColor = MaterialTheme.colorScheme.onSurfaceVariant
+        }
+        lanInfo.state == LanState.RUNNING -> {
+            lanStatusIcon = Icons.Rounded.Check
+            lanStatusText = "运行中"
+            lanStatusColor = successColor
+        }
+        lanInfo.state == LanState.STARTING -> {
+            lanStatusIcon = Icons.Rounded.Refresh
+            lanStatusText = "启动中"
+            lanStatusColor = warningColor
+        }
+        lanInfo.state == LanState.ERROR -> {
+            lanStatusIcon = Icons.Rounded.Warning
+            lanStatusText = "异常"
+            lanStatusColor = MaterialTheme.colorScheme.error
+        }
+        else -> {
+            lanStatusIcon = Icons.Rounded.Refresh
+            lanStatusText = "启动中"
+            lanStatusColor = warningColor
+        }
+    }
+
+    val remoteStatusIcon: ImageVector?
+    val remoteStatusText: String
+    val remoteStatusColor: Color
+    when {
+        !remoteConfigured -> {
+            remoteStatusIcon = null
+            remoteStatusText = "未配置"
+            remoteStatusColor = MaterialTheme.colorScheme.onSurfaceVariant
+        }
+        !cfg.remoteEnabled -> {
+            remoteStatusIcon = null
+            remoteStatusText = "已关闭"
+            remoteStatusColor = MaterialTheme.colorScheme.onSurfaceVariant
+        }
+        wssState == WssState.ONLINE -> {
+            remoteStatusIcon = Icons.Rounded.Check
+            remoteStatusText = "已连接"
+            remoteStatusColor = successColor
+        }
+        wssState == WssState.CONNECTING -> {
+            remoteStatusIcon = Icons.Rounded.Refresh
+            remoteStatusText = if (!wssError.isNullOrBlank()) "重连中" else "连接中"
+            remoteStatusColor = warningColor
+        }
+        wssState == WssState.ERROR -> {
+            remoteStatusIcon = Icons.Rounded.Warning
+            remoteStatusText = "连接异常"
+            remoteStatusColor = MaterialTheme.colorScheme.error
+        }
+        else -> {
+            remoteStatusIcon = null
+            remoteStatusText = "已关闭"
+            remoteStatusColor = MaterialTheme.colorScheme.onSurfaceVariant
+        }
+    }
+
+    fun openDocsUrl(url: String) {
+        runCatching {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure {
+            scope.launch { snackbarHostState.showSnackbar("无法打开浏览器：$url") }
+        }
     }
 
     Scaffold(
@@ -259,13 +352,15 @@ fun HomeScreen(
                                 )
                                 Text(
                                     text = when {
-                                        wssState == WssState.ERROR -> wssError ?: "Hub 连接异常"
-                                        lanInfo.state == LanState.ERROR -> lanInfo.error ?: "局域网服务异常"
+                                        remoteActive && wssState == WssState.ERROR -> wssError ?: "远程中转连接异常"
+                                        cfg.lanEnabled && lanInfo.state == LanState.ERROR -> lanInfo.error ?: "局域网服务异常"
                                         running -> "前台服务已就绪，正在等待 AI 指令"
                                         else -> "开启下方通道或点击按钮启动服务"
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = if (wssState == WssState.ERROR || lanInfo.state == LanState.ERROR) {
+                                    color = if ((remoteActive && wssState == WssState.ERROR) ||
+                                        (cfg.lanEnabled && lanInfo.state == LanState.ERROR)
+                                    ) {
                                         MaterialTheme.colorScheme.error
                                     } else {
                                         heroSecondaryColor
@@ -318,7 +413,7 @@ fun HomeScreen(
                                     GatewayForegroundService.stop(ctx)
                                 } else if (!cfg.isConfigured()) {
                                     scope.launch {
-                                        snackbarHostState.showSnackbar("请先开启局域网直连或完成远程 Hub 配对")
+                                        snackbarHostState.showSnackbar("请先开启局域网直连或配置远程中转")
                                     }
                                 } else {
                                     GatewayForegroundService.start(ctx)
@@ -356,210 +451,88 @@ fun HomeScreen(
                 }
             }
 
-            // Block 2: 连接通道 (通道即开关)
+            // Block 2: 连接通道 (2-Column Side-by-Side Equal-Height Cards)
             SettingsSectionHeader("连接通道")
-            SettingsGroupCard {
-                // Row 1: Remote Hub
-                ListItem(
-                    modifier = if (cfg.isRemoteConfigured()) {
-                        Modifier.clickable { showRemoteSheet = true }
-                    } else {
-                        Modifier
-                    },
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    leadingContent = {
-                        Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = null,
-                            tint = if (cfg.isRemoteConfigured() && wssState == WssState.ONLINE) {
-                                MaterialTheme.colorScheme.primary
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Left Card: 局域网直连
+                ChannelSummaryCard(
+                    title = "局域网直连",
+                    checked = cfg.lanEnabled,
+                    onCheckedChange = { wantEnabled ->
+                        val updated = cfg.copy(lanEnabled = wantEnabled)
+                        app.configStore.save(updated)
+                        if (wantEnabled) {
+                            if (running) {
+                                app.lanMcpServer.start(updated)
                             } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                                GatewayForegroundService.start(ctx)
                             }
-                        )
-                    },
-                    headlineContent = { Text("远程连接") },
-                    supportingContent = {
-                        if (!cfg.isRemoteConfigured()) {
-                            Text("未配对 · 跨网远程控制")
-                        } else {
-                            Text(
-                                text = "$remoteHost · $remoteStatusLabel · 点击查看接入信息",
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    },
-                    trailingContent = {
-                        if (!cfg.isRemoteConfigured()) {
-                            FilledTonalButton(
-                                onClick = {
-                                    pairingError = null
-                                    showPairingDialog = true
-                                }
-                            ) {
-                                Text("去配对")
+                            scope.launch {
+                                snackbarHostState.showSnackbar("已开启局域网直连")
                             }
                         } else {
-                            Box {
-                                IconButton(onClick = { showRemoteMenu = true }) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.MoreVert,
-                                        contentDescription = "远程连接选项"
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = showRemoteMenu,
-                                    onDismissRequest = { showRemoteMenu = false }
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("电脑端接入信息") },
-                                        onClick = {
-                                            showRemoteMenu = false
-                                            showRemoteSheet = true
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("重新配对") },
-                                        onClick = {
-                                            showRemoteMenu = false
-                                            pairingError = null
-                                            showPairingDialog = true
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = "断开并清除配置",
-                                                color = MaterialTheme.colorScheme.error
-                                            )
-                                        },
-                                        onClick = {
-                                            showRemoteMenu = false
-                                            app.wssClient.stop()
-                                            app.configStore.save(
-                                                cfg.copy(hubWsUrl = "", deviceToken = "")
-                                            )
-                                            scope.launch {
-                                                snackbarHostState.showSnackbar("已断开并清除远程 Hub 配置")
-                                            }
-                                        }
-                                    )
-                                }
+                            app.lanMcpServer.stop()
+                            scope.launch {
+                                snackbarHostState.showSnackbar("已关闭局域网直连")
                             }
                         }
-                    }
+                    },
+                    statusIcon = lanStatusIcon,
+                    statusText = lanStatusText,
+                    statusColor = lanStatusColor,
+                    addressText = lanAddressLabel,
+                    addressMonospace = cfg.lanEnabled && lanInfo.state == LanState.RUNNING && lanInfo.mcpUrl.isNotBlank(),
+                    onClick = { showLanSheet = true },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
 
-                GhostGroupDivider()
-
-                // Row 2: LAN Direct MCP (real Switch + inline AnimatedVisibility expansion)
-                ListItem(
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    leadingContent = {
-                        Icon(
-                            imageVector = Icons.Rounded.Build,
-                            contentDescription = null,
-                            tint = if (cfg.lanEnabled) {
-                                MaterialTheme.colorScheme.primary
+                // Right Card: 远程中转
+                ChannelSummaryCard(
+                    title = "远程中转",
+                    checked = remoteActive,
+                    onCheckedChange = { wantEnabled ->
+                        if (wantEnabled && !remoteConfigured) {
+                            remoteSheetEditing = true
+                            showRemoteSheet = true
+                        } else if (wantEnabled) {
+                            val updated = cfg.copy(remoteEnabled = true)
+                            app.configStore.save(updated)
+                            if (running) {
+                                app.wssClient.start(updated)
                             } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                                GatewayForegroundService.start(ctx)
                             }
-                        )
-                    },
-                    headlineContent = { Text("局域网直连") },
-                    supportingContent = {
-                        Text(
-                            text = when {
-                                !cfg.lanEnabled -> "同一 Wi-Fi 下零配置直连"
-                                lanInfo.state == LanState.RUNNING -> "已监听 :${cfg.lanPort}/mcp"
-                                lanInfo.state == LanState.STARTING -> "正在启动局域网 MCP 服务…"
-                                lanInfo.state == LanState.ERROR -> lanInfo.error ?: "启动失败"
-                                else -> "等待前台服务启动"
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    trailingContent = {
-                        Switch(
-                            checked = cfg.lanEnabled,
-                            onCheckedChange = { wantEnabled ->
-                                val updated = cfg.copy(lanEnabled = wantEnabled)
-                                app.configStore.save(updated)
-                                if (wantEnabled) {
-                                    if (running) {
-                                        app.lanMcpServer.start(updated)
-                                    } else {
-                                        GatewayForegroundService.start(ctx)
-                                    }
-                                    scope.launch {
-                                        snackbarHostState.showSnackbar("已开启局域网直连")
-                                    }
-                                } else {
-                                    app.lanMcpServer.stop()
-                                    scope.launch {
-                                        snackbarHostState.showSnackbar("已关闭局域网直连")
-                                    }
-                                }
+                            scope.launch {
+                                snackbarHostState.showSnackbar("已开启远程中转")
                             }
-                        )
-                    }
-                )
-
-                AnimatedVisibility(visible = cfg.lanEnabled) {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
-                        shape = GhostShapes.InnerCard,
-                        color = MaterialTheme.colorScheme.surfaceContainer
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = "在同 Wi-Fi 的 AI 客户端里粘贴以下配置即可，电脑端无需运行任何程序。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = lanInfo.mcpUrl.ifBlank { "http://<device-ip>:${cfg.lanPort}/mcp" },
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                FilledTonalButton(
-                                    onClick = {
-                                        val snippet = app.lanMcpServer.buildClientConfigSnippet(cfg)
-                                        copyToClipboard(ctx, "GhostDroid MCP JSON", snippet)
-                                        scope.launch { snackbarHostState.showSnackbar("已复制 MCP JSON") }
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("复制 MCP JSON", maxLines = 1)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        val cmd = app.lanMcpServer.buildClaudeCodeCommand(cfg)
-                                        copyToClipboard(ctx, "Claude Code 命令", cmd)
-                                        scope.launch { snackbarHostState.showSnackbar("已复制 Claude Code 命令") }
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Claude Code 命令", maxLines = 1)
-                                }
+                        } else {
+                            app.configStore.save(cfg.copy(remoteEnabled = false))
+                            app.wssClient.stop()
+                            scope.launch {
+                                snackbarHostState.showSnackbar("已关闭远程中转")
                             }
                         }
-                    }
-                }
+                    },
+                    statusIcon = remoteStatusIcon,
+                    statusText = remoteStatusText,
+                    statusColor = remoteStatusColor,
+                    addressText = if (remoteConfigured) remoteHost else "跨网与多设备",
+                    addressMonospace = remoteConfigured,
+                    onClick = {
+                        remoteSheetEditing = !remoteConfigured
+                        showRemoteSheet = true
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                )
             }
 
             // Block 3: 能力概览与最近动态
@@ -648,222 +621,605 @@ fun HomeScreen(
         }
     }
 
-    if (showRemoteSheet && cfg.isRemoteConfigured()) {
+    // Symmetric Sheet 1: 局域网直连
+    if (showLanSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        val derivedMcpUrl = remember(cfg.hubWsUrl) {
-            deriveHubMcpUrl(cfg.hubWsUrl)
-        }
-        val mcpTemplateJson = remember(derivedMcpUrl) {
-            """
-            {
-              "mcpServers": {
-                "ghostdroid": {
-                  "url": "$derivedMcpUrl",
-                  "headers": {
-                    "Authorization": "Bearer <你的 HUB_AUTH_TOKEN>"
-                  }
-                }
-              }
-            }
-            """.trimIndent()
+        val lanMcpUrl = lanInfo.mcpUrl.ifBlank { "http://<device-ip>:${cfg.lanPort}/mcp" }
+        val lanSnippet = remember(selectedLanClient, lanMcpUrl, cfg.lanToken) {
+            ClientSnippetBuilder.buildSnippet(
+                client = selectedLanClient,
+                serverName = "ghostdroid",
+                mcpUrl = lanMcpUrl,
+                bearerToken = cfg.lanToken
+            )
         }
 
         ModalBottomSheet(
-            onDismissRequest = { showRemoteSheet = false },
+            onDismissRequest = { showLanSheet = false },
             sheetState = sheetState,
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Text(
-                    text = "电脑端接入信息",
+                    text = "局域网直连",
                     style = MaterialTheme.typography.titleLarge
                 )
 
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = GhostShapes.InnerCard,
-                    color = MaterialTheme.colorScheme.surfaceContainer
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "本机状态",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = remoteStatusLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (wssState == WssState.ONLINE) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                }
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "设备标识",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = cfg.deviceName,
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        GhostGroupDivider(modifier = Modifier.padding(horizontal = 0.dp))
-                        Text(
-                            text = "MCP HTTP 地址",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = derivedMcpUrl,
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-
-                FilledTonalButton(
-                    onClick = {
-                        copyToClipboard(ctx, "GhostDroid Hub MCP Config", mcpTemplateJson)
-                        scope.launch { snackbarHostState.showSnackbar("已复制 MCP 配置模板") }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("复制 MCP 配置模板")
-                }
-
-                Text(
-                    text = "手机只保存设备凭证，不包含 HUB_AUTH_TOKEN；粘贴后请将占位符替换为部署 Hub 时设置的 HUB_AUTH_TOKEN。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
+                if (!cfg.lanEnabled) {
+                    Text(
+                        text = "手机和电脑在同一 Wi-Fi 下直接连接，电脑端无需安装任何服务端。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
                         onClick = {
-                            showRemoteSheet = false
-                            pairingError = null
-                            showPairingDialog = true
-                        },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("重新配对")
-                    }
-                    TextButton(
-                        onClick = {
-                            showRemoteSheet = false
-                            app.wssClient.stop()
-                            app.configStore.save(
-                                cfg.copy(hubWsUrl = "", deviceToken = "")
-                            )
-                            scope.launch {
-                                snackbarHostState.showSnackbar("已断开并清除远程 Hub 配置")
+                            val updated = cfg.copy(lanEnabled = true)
+                            app.configStore.save(updated)
+                            if (running) {
+                                app.lanMcpServer.start(updated)
+                            } else {
+                                GatewayForegroundService.start(ctx)
                             }
+                            scope.launch { snackbarHostState.showSnackbar("已开启局域网直连") }
                         },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("开启局域网直连")
+                    }
+                } else {
+                    // Live URL row with quick copy
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = GhostShapes.InnerCard,
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "MCP 地址",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = lanMcpUrl,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    copyToClipboard(ctx, "GhostDroid LAN URL", lanMcpUrl)
+                                    scope.launch { snackbarHostState.showSnackbar("已复制地址") }
+                                }
+                            ) {
+                                Text("复制")
+                            }
+                        }
+                    }
+
+                    // 4-client FilterChip horizontal row
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        McpClientKind.entries.forEach { client ->
+                            FilterChip(
+                                selected = selectedLanClient == client,
+                                onClick = { selectedLanClient = client },
+                                label = { Text(client.label, maxLines = 1) }
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = selectedLanClient.hint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = GhostShapes.InnerCard,
+                        color = MaterialTheme.colorScheme.surfaceContainer
                     ) {
                         Text(
-                            text = "断开并清除配置",
-                            color = MaterialTheme.colorScheme.error
+                            text = lanSnippet,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(14.dp)
                         )
+                    }
+
+                    FilledTonalButton(
+                        onClick = {
+                            copyToClipboard(ctx, "GhostDroid ${selectedLanClient.label}", lanSnippet)
+                            scope.launch { snackbarHostState.showSnackbar("已复制 ${selectedLanClient.label} 配置") }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("复制配置")
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = { openDocsUrl(ClientSnippetBuilder.DOCS_LAN_URL) }) {
+                            Text("查看接入文档 ↗")
+                        }
+                        TextButton(
+                            onClick = {
+                                app.configStore.regenerateLanToken()
+                                scope.launch { snackbarHostState.showSnackbar("已轮换局域网密钥") }
+                            }
+                        ) {
+                            Text("轮换密钥")
+                        }
                     }
                 }
             }
         }
     }
 
-    if (showPairingDialog) {
-        PairingCodeDialog(
-            defaultHubHttpUrl = cfg.defaultHubHttpUrl,
-            defaultDeviceName = cfg.deviceName,
-            defaultWsUrl = cfg.hubWsUrl,
-            defaultDeviceToken = cfg.deviceToken,
-            busy = pairingBusy,
-            errorText = pairingError,
-            onDismiss = { if (!pairingBusy) showPairingDialog = false },
-            onRedeem = { hubHttpUrl, code, deviceName ->
-                pairingBusy = true
-                pairingError = null
-                scope.launch {
-                    app.pairingClient.redeemCode(hubHttpUrl, code, deviceName)
-                        .onSuccess { res ->
-                            val updated = cfg.copy(
-                                hubWsUrl = res.wsUrl,
-                                deviceToken = res.deviceToken,
-                                deviceName = res.deviceName.ifBlank { cfg.deviceName }
-                            )
-                            app.configStore.save(updated)
-                            if (running) {
-                                app.wssClient.start(updated)
-                            }
-                            showPairingDialog = false
-                            snackbarHostState.showSnackbar("远程 Hub 绑定成功：${res.deviceName}")
-                        }
-                        .onFailure { err ->
-                            pairingError = err.message ?: "配对失败，请检查配对码"
-                        }
-                    pairingBusy = false
-                }
+    // Symmetric Sheet 2: 远程中转
+    if (showRemoteSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var editWsUrl by remember(cfg.hubWsUrl, remoteSheetEditing) { mutableStateOf(cfg.hubWsUrl) }
+        var editToken by remember(cfg.deviceToken, remoteSheetEditing) { mutableStateOf(cfg.deviceToken) }
+        var editDeviceName by remember(cfg.deviceName, remoteSheetEditing) { mutableStateOf(cfg.deviceName) }
+        var pasteFeedback by remember(remoteSheetEditing) { mutableStateOf<String?>(null) }
+        var pasteIsError by remember(remoteSheetEditing) { mutableStateOf(false) }
+
+        val showSetupForm = !remoteConfigured || remoteSheetEditing
+        val formValid =
+            (editWsUrl.trim().startsWith("ws://") || editWsUrl.trim().startsWith("wss://")) &&
+                editToken.trim().isNotBlank()
+
+        ModalBottomSheet(
+            onDismissRequest = {
+                showRemoteSheet = false
+                remoteSheetEditing = false
             },
-            onSaveManual = { wsUrl, token, newDeviceName ->
-                val updated = cfg.copy(
-                    hubWsUrl = wsUrl.trim(),
-                    deviceToken = token.trim(),
-                    deviceName = newDeviceName.trim().ifBlank { cfg.deviceName }
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = "远程中转",
+                    style = MaterialTheme.typography.titleLarge
                 )
-                app.configStore.save(updated)
-                if (running) {
-                    app.wssClient.start(updated)
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "通过你部署在 Cloudflare 或 VPS 上的中转服务（Hub）转发：手机出站连上中转，电脑端 AI 再连中转即可跨网控制，也支持多台设备共用一个入口。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(
+                        onClick = { openDocsUrl(ClientSnippetBuilder.DOCS_HUB_DEPLOY_URL) },
+                        modifier = Modifier.align(Alignment.Start)
+                    ) {
+                        Text("如何部署中转服务 ↗")
+                    }
                 }
-                showPairingDialog = false
-                scope.launch {
-                    snackbarHostState.showSnackbar("已保存远程 Hub 配置")
+
+                if (showSetupForm) {
+                    FilledTonalButton(
+                        onClick = {
+                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val text = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim().orEmpty()
+                            if (text.isBlank()) {
+                                pasteIsError = true
+                                pasteFeedback = "剪贴板为空"
+                            } else {
+                                val parsed = runCatching { Uri.parse(text) }.getOrNull()
+                                if (parsed != null && parsed.scheme == "adbgw" && parsed.host == "pair") {
+                                    val hub = parsed.getQueryParameter("hub")?.trim().orEmpty()
+                                    val token = parsed.getQueryParameter("token")?.trim().orEmpty()
+                                    val name = parsed.getQueryParameter("name")?.trim().orEmpty()
+                                    if (hub.isNotBlank()) editWsUrl = hub
+                                    if (token.isNotBlank()) editToken = token
+                                    if (name.isNotBlank()) editDeviceName = name
+                                    if (hub.startsWith("ws://") || hub.startsWith("wss://")) {
+                                        pasteIsError = false
+                                        pasteFeedback = "已解析并填充配置链接"
+                                    } else {
+                                        pasteIsError = true
+                                        pasteFeedback = "链接缺少有效的 ws:// 或 wss:// 地址"
+                                    }
+                                } else {
+                                    pasteIsError = true
+                                    pasteFeedback = "未检测到 adbgw://pair 配置链接"
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("从剪贴板粘贴配置链接")
+                    }
+
+                    if (!pasteFeedback.isNullOrBlank()) {
+                        Text(
+                            text = pasteFeedback.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (pasteIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = editWsUrl,
+                        onValueChange = { editWsUrl = it },
+                        label = { Text("中转服务地址 (wss://...)") },
+                        placeholder = { Text("wss://hub.example.com/agent/ws") },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = editToken,
+                        onValueChange = { editToken = it },
+                        label = { Text("设备接入密钥 (DEVICE_ENROLL_TOKEN)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val updated = cfg.copy(
+                                    hubWsUrl = editWsUrl.trim(),
+                                    deviceToken = editToken.trim(),
+                                    deviceName = editDeviceName.trim().ifBlank { cfg.deviceName },
+                                    remoteEnabled = true
+                                )
+                                app.configStore.save(updated)
+                                if (running) {
+                                    app.wssClient.start(updated)
+                                } else {
+                                    GatewayForegroundService.start(ctx)
+                                }
+                                remoteSheetEditing = false
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("已保存并开启远程中转")
+                                }
+                            },
+                            enabled = formValid,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("保存并开启")
+                        }
+                        if (remoteConfigured) {
+                            TextButton(onClick = { remoteSheetEditing = false }) {
+                                Text("取消")
+                            }
+                        }
+                    }
+                } else {
+                    // Section 1: 本机 → 中转服务
+                    Text(
+                        text = "本机 → 中转服务",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = GhostShapes.InnerCard,
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "连接状态",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (remoteStatusIcon != null) {
+                                        Icon(
+                                            imageVector = remoteStatusIcon,
+                                            contentDescription = null,
+                                            tint = remoteStatusColor,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = remoteStatusText,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = remoteStatusColor
+                                    )
+                                }
+                            }
+                            if (wssState == WssState.ERROR && !wssError.isNullOrBlank()) {
+                                Text(
+                                    text = wssError.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "中转地址",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = remoteHost,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "设备标识",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = cfg.deviceName,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { remoteSheetEditing = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("编辑配置")
+                        }
+                        TextButton(
+                            onClick = {
+                                showRemoteSheet = false
+                                remoteSheetEditing = false
+                                app.wssClient.stop()
+                                app.configStore.save(
+                                    cfg.copy(hubWsUrl = "", deviceToken = "", remoteEnabled = false)
+                                )
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("已清除远程中转配置")
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "清除配置",
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+
+                    GhostGroupDivider(modifier = Modifier.padding(horizontal = 0.dp))
+
+                    // Section 2: AI 客户端 → 中转服务
+                    Text(
+                        text = "AI 客户端 → 中转服务",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+
+                    val derivedMcpUrl = remember(cfg.hubWsUrl) {
+                        ClientSnippetBuilder.deriveRemoteMcpUrl(cfg.hubWsUrl)
+                    }
+                    val remoteSnippet = remember(selectedRemoteClient, derivedMcpUrl) {
+                        ClientSnippetBuilder.buildSnippet(
+                            client = selectedRemoteClient,
+                            serverName = "ghostdroid",
+                            mcpUrl = derivedMcpUrl,
+                            bearerToken = "<你的 HUB_AUTH_TOKEN>"
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        McpClientKind.entries.forEach { client ->
+                            FilterChip(
+                                selected = selectedRemoteClient == client,
+                                onClick = { selectedRemoteClient = client },
+                                label = { Text(client.label, maxLines = 1) }
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = selectedRemoteClient.hint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = GhostShapes.InnerCard,
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Text(
+                            text = remoteSnippet,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(14.dp)
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = {
+                            copyToClipboard(ctx, "GhostDroid Remote ${selectedRemoteClient.label}", remoteSnippet)
+                            scope.launch { snackbarHostState.showSnackbar("已复制配置模板") }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("复制配置模板")
+                    }
+
+                    Text(
+                        text = "粘贴后请将占位符替换为部署中转服务时设置的 HUB_AUTH_TOKEN",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    TextButton(onClick = { openDocsUrl(ClientSnippetBuilder.DOCS_BASE_URL) }) {
+                        Text("查看接入文档 ↗")
+                    }
                 }
             }
-        )
+        }
     }
 }
 
-private fun deriveHubMcpUrl(wsUrl: String): String {
-    val trimmed = wsUrl.trim()
-    val httpBase = when {
-        trimmed.startsWith("wss://") -> "https://" + trimmed.removePrefix("wss://")
-        trimmed.startsWith("ws://") -> "http://" + trimmed.removePrefix("ws://")
-        else -> trimmed
-    }
-    return runCatching {
-        val parsed = Uri.parse(httpBase)
-        val scheme = parsed.scheme ?: "https"
-        val authority = parsed.authority.orEmpty()
-        if (authority.isNotBlank()) "$scheme://$authority/mcp" else httpBase
-    }.getOrElse {
-        httpBase.replace(Regex("/agent/ws/?$"), "/mcp")
+@Composable
+private fun ChannelSummaryCard(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    statusIcon: ImageVector?,
+    statusText: String,
+    statusColor: Color,
+    addressText: String,
+    addressMonospace: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Row 1: Title + Switch
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = checked,
+                        onCheckedChange = onCheckedChange
+                    )
+                }
+
+                // Row 2: Semantic status icon + text
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (statusIcon != null) {
+                        Icon(
+                            imageVector = statusIcon,
+                            contentDescription = null,
+                            tint = statusColor,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = statusColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Row 3: 1-line address / description
+                Text(
+                    text = addressText,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = if (addressMonospace) FontFamily.Monospace else FontFamily.Default
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            // Footer
+            Text(
+                text = "配置与接入 →",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(top = 12.dp)
+            )
+        }
     }
 }

@@ -3,48 +3,27 @@ package dev.adbgateway.ui.theme
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.net.Uri
 import android.os.Build
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.Shapes
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -57,10 +36,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -392,222 +368,13 @@ fun NavRecentsIcon(color: Color, modifier: Modifier = Modifier.size(18.dp)) {
     }
 }
 
+@Composable
+fun ghostSuccessColor(): Color = if (isSystemInDarkTheme()) Color(0xFF81C784) else Color(0xFF2E7D32)
+
+@Composable
+fun ghostWarningColor(): Color = if (isSystemInDarkTheme()) Color(0xFFFFB74D) else Color(0xFFB26A00)
+
 fun copyToClipboard(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText(label, text))
-}
-
-fun formatPairingCode(raw: String): String {
-    val clean = raw.uppercase().filter { it.isLetterOrDigit() }.take(6)
-    return if (clean.length > 3) "${clean.take(3)}-${clean.drop(3)}" else clean
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun PairingCodeDialog(
-    defaultHubHttpUrl: String,
-    defaultDeviceName: String,
-    defaultWsUrl: String = "",
-    defaultDeviceToken: String = "",
-    busy: Boolean,
-    errorText: String?,
-    onDismiss: () -> Unit,
-    onRedeem: (hubHttpUrl: String, code: String, deviceName: String) -> Unit,
-    onSaveManual: (wsUrl: String, deviceToken: String, deviceName: String) -> Unit
-) {
-    val ctx = LocalContext.current
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = 配对码, 1 = 手动 / 链接
-    var hubUrl by remember(defaultHubHttpUrl) { mutableStateOf(defaultHubHttpUrl) }
-    var expandHubUrl by remember { mutableStateOf(false) }
-    var code by remember { mutableStateOf("") }
-    var deviceName by remember(defaultDeviceName) { mutableStateOf(defaultDeviceName) }
-
-    var manualWsUrl by remember(defaultWsUrl) { mutableStateOf(defaultWsUrl) }
-    var manualToken by remember(defaultDeviceToken) { mutableStateOf(defaultDeviceToken) }
-    var pasteFeedback by remember { mutableStateOf<String?>(null) }
-    var pasteIsError by remember { mutableStateOf(false) }
-
-    val hubHost = remember(hubUrl) {
-        runCatching { Uri.parse(hubUrl.trim()).host }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: hubUrl.trim().ifBlank { "未设置" }
-    }
-
-    val manualValid = (manualWsUrl.trim().startsWith("ws://") || manualWsUrl.trim().startsWith("wss://")) &&
-        manualToken.trim().isNotBlank()
-
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        title = {
-            Text(text = "连接远程 Hub")
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    SegmentedButton(
-                        selected = selectedTab == 0,
-                        onClick = { if (!busy) selectedTab = 0 },
-                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
-                    ) {
-                        Text("配对码")
-                    }
-                    SegmentedButton(
-                        selected = selectedTab == 1,
-                        onClick = { if (!busy) selectedTab = 1 },
-                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
-                    ) {
-                        Text("手动 / 链接")
-                    }
-                }
-
-                if (selectedTab == 0) {
-                    OutlinedTextField(
-                        value = code,
-                        onValueChange = { code = formatPairingCode(it) },
-                        label = { Text("6 位配对码") },
-                        placeholder = { Text("GH7-K2P") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.titleLarge.copy(
-                            fontFamily = FontFamily.Monospace,
-                            letterSpacing = 2.sp
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "服务器：$hubHost",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = { expandHubUrl = !expandHubUrl }) {
-                            Text(if (expandHubUrl) "收起" else "修改")
-                        }
-                    }
-
-                    AnimatedVisibility(visible = expandHubUrl) {
-                        OutlinedTextField(
-                            value = hubUrl,
-                            onValueChange = { hubUrl = it },
-                            label = { Text("Hub HTTP 地址") },
-                            placeholder = { Text("https://hub.example.com") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-
-                    Text(
-                        text = "配对码仅用于将本机绑定到 Hub（5 分钟内单次有效）；电脑端 AI 连接 Hub 时请使用 HUB_AUTH_TOKEN。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    if (!errorText.isNullOrBlank()) {
-                        Text(
-                            text = errorText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                } else {
-                    FilledTonalButton(
-                        onClick = {
-                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val text = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim().orEmpty()
-                            if (text.isBlank()) {
-                                pasteIsError = true
-                                pasteFeedback = "剪贴板为空"
-                            } else {
-                                val parsed = runCatching { Uri.parse(text) }.getOrNull()
-                                if (parsed != null && parsed.scheme == "adbgw" && parsed.host == "pair") {
-                                    val hub = parsed.getQueryParameter("hub")?.trim().orEmpty()
-                                    val token = parsed.getQueryParameter("token")?.trim().orEmpty()
-                                    val name = parsed.getQueryParameter("name")?.trim().orEmpty()
-                                    if (hub.isNotBlank()) manualWsUrl = hub
-                                    if (token.isNotBlank()) manualToken = token
-                                    if (name.isNotBlank()) deviceName = name
-                                    if (hub.startsWith("ws://") || hub.startsWith("wss://")) {
-                                        pasteIsError = false
-                                        pasteFeedback = "已解析并填充配置链接"
-                                    } else {
-                                        pasteIsError = true
-                                        pasteFeedback = "链接缺少有效的 ws:// 或 wss:// 地址"
-                                    }
-                                } else {
-                                    pasteIsError = true
-                                    pasteFeedback = "未检测到 adbgw://pair 配置链接"
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("从剪贴板粘贴配置链接")
-                    }
-
-                    if (!pasteFeedback.isNullOrBlank()) {
-                        Text(
-                            text = pasteFeedback.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (pasteIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = manualWsUrl,
-                        onValueChange = { manualWsUrl = it },
-                        label = { Text("Hub WebSocket 地址 (wss://...)") },
-                        placeholder = { Text("wss://hub.example.com/agent/ws") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = manualToken,
-                        onValueChange = { manualToken = it },
-                        label = { Text("设备接入密钥 (DEVICE_ENROLL_TOKEN)") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            if (selectedTab == 0) {
-                Button(
-                    onClick = { onRedeem(hubUrl.trim(), code.replace("-", "").trim(), deviceName.trim()) },
-                    enabled = !busy && code.replace("-", "").length == 6 && hubUrl.isNotBlank()
-                ) {
-                    if (busy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                        Spacer(Modifier.width(8.dp))
-                    }
-                    Text("验证并绑定")
-                }
-            } else {
-                Button(
-                    onClick = { onSaveManual(manualWsUrl.trim(), manualToken.trim(), deviceName.trim()) },
-                    enabled = !busy && manualValid
-                ) {
-                    Text("保存并绑定")
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) {
-                Text("取消")
-            }
-        }
-    )
 }
