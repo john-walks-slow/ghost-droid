@@ -1,0 +1,11 @@
+# Add this single rule ABOVE `http_status:404` in /etc/cloudflared/config.yml
+# Serves BOTH /agent/ws (WSS for Android) AND /mcp (Streamable HTTP for AI) over HTTPS.
+# No frps, no frpc, no open inbound ports on the VPS!
+
+ingress:
+  - hostname: mcp.yourdomain.com
+    service: http://127.0.0.1:8765
+    originRequest:
+      connectTimeout: 10s
+      keepAliveTimeout: 90s
+  - service: http_status:404

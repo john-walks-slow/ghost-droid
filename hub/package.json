@@ -1,0 +1,20 @@
+{
+  "name": "adb-gateway-hub",
+  "version": "0.3.0",
+  "description": "Unified Reverse-WSS + Streamable HTTP MCP Hub for Android ADB Gateway (Node/VPS + Cloudflare Workers)",
+  "type": "module",
+  "main": "dist/node/server.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/node/server.js",
+    "test": "tsc && node --test test/hub.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/ws": "^8.5.13",
+    "typescript": "^5.6.3"
+  }
+}

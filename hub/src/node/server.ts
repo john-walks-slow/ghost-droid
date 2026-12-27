@@ -1,0 +1,425 @@
+/**
+ * Node/VPS self-hosted Hub for Android ADB Gateway v0.3.
+ * Single process serving:
+ *   - WS   /agent/ws  (Reverse WebSocket connections from Android devices)
+ *   - POST /mcp       (Streamable HTTP MCP endpoint for AI clients)
+ *   - POST /pair      (Mint adbgw://pair?... URI for onboarding a new Android device)
+ *   - GET  /health    (Liveness + connected device count)
+ */
+import crypto from "node:crypto";
+import http from "node:http";
+import { WebSocket, WebSocketServer } from "ws";
+import { handleMcpRpc, SERVER_INFO } from "../core/mcp.js";
+import {
+  buildPairingUri,
+  type AgentInboundMessage,
+  type DeviceBridge,
+  type DeviceMeta,
+  type HubRuntimeConfig,
+  type JsonRpcRequest,
+  type RpcRequestMessage,
+} from "../core/protocol.js";
+
+export interface NodeHubOptions {
+  host?: string;
+  port?: number;
+  hubAuthToken: string;
+  deviceEnrollToken: string;
+  publicWsUrl?: string;
+  runtime?: HubRuntimeConfig;
+}
+
+interface PendingRpc {
+  resolve: (value: unknown) => void;
+  reject: (reason: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface ConnectedAgent {
+  ws: WebSocket;
+  meta: DeviceMeta;
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+export class NodeHub implements DeviceBridge {
+  private readonly agents = new Map<string, ConnectedAgent>();
+  private readonly pending = new Map<string, PendingRpc>();
+  private readonly sessions = new Set<string>();
+  public readonly server: http.Server;
+  private readonly wss: WebSocketServer;
+  private readonly opts: Required<Omit<NodeHubOptions, "publicWsUrl">> & { publicWsUrl?: string };
+
+  constructor(options: NodeHubOptions) {
+    this.opts = {
+      host: options.host ?? "127.0.0.1",
+      port: options.port ?? 8765,
+      hubAuthToken: options.hubAuthToken,
+      deviceEnrollToken: options.deviceEnrollToken,
+      publicWsUrl: options.publicWsUrl,
+      runtime: options.runtime ?? { guardrailMode: "off", preferredDisplay: "virtual" },
+    };
+
+    this.server = http.createServer((req, res) => {
+      void this.handleHttp(req, res);
+    });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
+
+    this.server.on("upgrade", (req, socket, head) => {
+      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      if (url.pathname !== "/agent/ws") {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      this.wss.handleUpgrade(req, socket, head, (ws) => {
+        this.attachAgentSocket(ws);
+      });
+    });
+  }
+
+  listDevices(): DeviceMeta[] {
+    return Array.from(this.agents.values()).map((a) => ({ ...a.meta }));
+  }
+
+  invokeDevice(
+    deviceId: string | undefined,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = 30_000
+  ): Promise<unknown> {
+    const target = this.resolveAgent(deviceId);
+    const reqId = crypto.randomUUID();
+    const frame: RpcRequestMessage = { type: "rpc_req", id: reqId, method, params };
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(reqId);
+        reject(new Error(`RPC timeout (${timeoutMs}ms) on device '${target.meta.deviceId}' for '${method}'`));
+      }, timeoutMs);
+
+      this.pending.set(reqId, { resolve, reject, timer });
+      try {
+        target.ws.send(JSON.stringify(frame));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(reqId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private resolveAgent(deviceId?: string): ConnectedAgent {
+    if (deviceId) {
+      const found = this.agents.get(deviceId);
+      if (!found) {
+        const online = Array.from(this.agents.keys()).join(", ") || "none";
+        throw new Error(`Device '${deviceId}' is not connected. Online devices: ${online}`);
+      }
+      return found;
+    }
+    const first = this.agents.values().next().value as ConnectedAgent | undefined;
+    if (!first) {
+      throw new Error("No Android devices are currently connected to the Hub.");
+    }
+    return first;
+  }
+
+  private attachAgentSocket(ws: WebSocket): void {
+    let registeredId: string | null = null;
+
+    const authTimeout = setTimeout(() => {
+      if (!registeredId) {
+        ws.close(4001, "Registration timeout");
+      }
+    }, 10_000);
+
+    ws.on("message", (data) => {
+      let msg: AgentInboundMessage;
+      try {
+        msg = JSON.parse(data.toString("utf-8")) as AgentInboundMessage;
+      } catch {
+        return;
+      }
+
+      if (msg.type === "register") {
+        if (!safeEqual(msg.token ?? "", this.opts.deviceEnrollToken)) {
+          ws.send(JSON.stringify({ type: "error", code: "UNAUTHORIZED", message: "Invalid device token" }));
+          ws.close(4003, "Unauthorized");
+          return;
+        }
+        const devId = (msg.deviceId || "android").trim();
+        const existing = this.agents.get(devId);
+        if (existing && existing.ws !== ws) {
+          existing.ws.close(4009, "Replaced by newer connection");
+        }
+        const now = new Date().toISOString();
+        const meta: DeviceMeta = {
+          deviceId: devId,
+          model: msg.model || "Android",
+          androidVersion: msg.androidVersion || "unknown",
+          shizukuConnected: Boolean(msg.shizukuConnected),
+          appVersion: msg.appVersion || "0.3.0",
+          connectedAt: now,
+          lastSeenAt: now,
+        };
+        registeredId = devId;
+        clearTimeout(authTimeout);
+        this.agents.set(devId, { ws, meta });
+        ws.send(JSON.stringify({ type: "registered", ok: true, deviceId: devId }));
+        return;
+      }
+
+      if (!registeredId) return;
+      const agent = this.agents.get(registeredId);
+      if (agent) {
+        agent.meta.lastSeenAt = new Date().toISOString();
+      }
+
+      if (msg.type === "ping") {
+        if (agent && typeof msg.shizukuConnected === "boolean") {
+          agent.meta.shizukuConnected = msg.shizukuConnected;
+        }
+        ws.send(JSON.stringify({ type: "pong" }));
+        return;
+      }
+
+      if (msg.type === "rpc_res") {
+        const pending = this.pending.get(msg.id);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        this.pending.delete(msg.id);
+        if (msg.ok) {
+          pending.resolve(msg.result);
+        } else {
+          pending.reject(new Error(msg.error || msg.errorCode || "Device RPC failed"));
+        }
+      }
+    });
+
+    ws.on("close", () => {
+      clearTimeout(authTimeout);
+      if (registeredId) {
+        const current = this.agents.get(registeredId);
+        if (current && current.ws === ws) {
+          this.agents.delete(registeredId);
+        }
+      }
+    });
+  }
+
+  private checkBearer(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+    const auth = req.headers.authorization ?? "";
+    if (!auth.startsWith("Bearer ") || !safeEqual(auth.slice(7).trim(), this.opts.hubAuthToken)) {
+      this.sendJson(res, 401, { error: "Unauthorized: Bearer token required" }, { "WWW-Authenticate": "Bearer" });
+      return false;
+    }
+    return true;
+  }
+
+  private sendJson(
+    res: http.ServerResponse,
+    status: number,
+    payload: unknown,
+    extraHeaders?: Record<string, string>
+  ): void {
+    const body = Buffer.from(JSON.stringify(payload), "utf-8");
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": String(body.length),
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Expose-Headers": "Mcp-Session-Id",
+      ...extraHeaders,
+    });
+    res.end(body);
+  }
+
+  private async readBody(req: http.IncomingMessage): Promise<string> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    }
+    return Buffer.concat(chunks).toString("utf-8");
+  }
+
+  private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id",
+      });
+      res.end();
+      return;
+    }
+
+    if (req.method === "GET" && path === "/health") {
+      this.sendJson(res, 200, {
+        status: "ok",
+        service: SERVER_INFO.name,
+        version: SERVER_INFO.version,
+        transport: "streamable-http",
+        connectedDevices: this.agents.size,
+        guardrailMode: this.opts.runtime.guardrailMode,
+        preferredDisplay: this.opts.runtime.preferredDisplay,
+      });
+      return;
+    }
+
+    if (req.method === "POST" && path === "/pair") {
+      if (!this.checkBearer(req, res)) return;
+      const raw = await this.readBody(req);
+      let body: { name?: string; publicWsUrl?: string } = {};
+      try {
+        body = raw ? (JSON.parse(raw) as typeof body) : {};
+      } catch {
+        this.sendJson(res, 400, { error: "Invalid JSON" });
+        return;
+      }
+      const name = (body.name || "phone").trim();
+      const wsUrl =
+        body.publicWsUrl ||
+        this.opts.publicWsUrl ||
+        `ws://${req.headers.host ?? `${this.opts.host}:${this.opts.port}`}/agent/ws`;
+      const uri = buildPairingUri(wsUrl, this.opts.deviceEnrollToken, name);
+      this.sendJson(res, 200, { deviceName: name, hubWsUrl: wsUrl, pairingUri: uri });
+      return;
+    }
+
+    if (path === "/mcp") {
+      if (!this.checkBearer(req, res)) return;
+
+      if (req.method === "DELETE") {
+        const sid = req.headers["mcp-session-id"];
+        if (typeof sid === "string") this.sessions.delete(sid);
+        res.writeHead(204, { "Access-Control-Allow-Origin": "*" });
+        res.end();
+        return;
+      }
+
+      if (req.method !== "POST") {
+        this.sendJson(res, 405, { error: "Use POST for Streamable HTTP MCP" });
+        return;
+      }
+
+      let payload: unknown;
+      try {
+        payload = JSON.parse(await this.readBody(req));
+      } catch (err) {
+        this.sendJson(res, 400, {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: `Parse error: ${String(err)}` },
+        });
+        return;
+      }
+
+      let sessionId = typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"] : undefined;
+      const extra: Record<string, string> = {};
+
+      if (Array.isArray(payload)) {
+        const responses = [];
+        for (const item of payload) {
+          if (item && typeof item === "object") {
+            const rpc = item as JsonRpcRequest;
+            if (rpc.method === "initialize" && !sessionId) {
+              sessionId = crypto.randomUUID();
+              this.sessions.add(sessionId);
+            }
+            const r = await handleMcpRpc(this, rpc, this.opts.runtime);
+            if (r) responses.push(r);
+          }
+        }
+        if (sessionId) extra["Mcp-Session-Id"] = sessionId;
+        if (responses.length === 0) {
+          res.writeHead(202, { "Access-Control-Allow-Origin": "*", ...extra });
+          res.end();
+        } else {
+          this.sendJson(res, 200, responses, extra);
+        }
+        return;
+      }
+
+      if (!payload || typeof payload !== "object") {
+        this.sendJson(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+        return;
+      }
+
+      const rpc = payload as JsonRpcRequest;
+      if (rpc.method === "initialize" && !sessionId) {
+        sessionId = crypto.randomUUID();
+        this.sessions.add(sessionId);
+      }
+      if (sessionId) extra["Mcp-Session-Id"] = sessionId;
+
+      const r = await handleMcpRpc(this, rpc, this.opts.runtime);
+      if (!r) {
+        res.writeHead(202, { "Access-Control-Allow-Origin": "*", ...extra });
+        res.end();
+      } else {
+        this.sendJson(res, 200, r, extra);
+      }
+      return;
+    }
+
+    this.sendJson(res, 404, { error: "Not found" });
+  }
+
+  listen(): Promise<{ host: string; port: number }> {
+    return new Promise((resolve) => {
+      this.server.listen(this.opts.port, this.opts.host, () => {
+        const addr = this.server.address();
+        const port = typeof addr === "object" && addr ? addr.port : this.opts.port;
+        resolve({ host: this.opts.host, port });
+      });
+    });
+  }
+
+  close(): Promise<void> {
+    return new Promise((resolve) => {
+      for (const a of this.agents.values()) a.ws.close();
+      this.agents.clear();
+      this.wss.close(() => {
+        this.server.close(() => resolve());
+      });
+    });
+  }
+}
+
+function loadRuntimeFromEnv(): HubRuntimeConfig {
+  const gm = (process.env.ADB_GW_GUARDRAIL_MODE ?? "off").toLowerCase();
+  const pd = (process.env.ADB_GW_PREFERRED_DISPLAY ?? "virtual").toLowerCase();
+  return {
+    guardrailMode: gm === "standard" || gm === "strict" ? gm : "off",
+    preferredDisplay: pd === "main" ? "main" : "virtual",
+  };
+}
+
+const isMain = process.argv[1] && new URL(import.meta.url).pathname === process.argv[1];
+if (isMain) {
+  const hubAuthToken = process.env.HUB_AUTH_TOKEN?.trim();
+  const deviceEnrollToken = process.env.DEVICE_ENROLL_TOKEN?.trim() || hubAuthToken;
+  if (!hubAuthToken || !deviceEnrollToken) {
+    console.error("Error: HUB_AUTH_TOKEN must be set in environment.");
+    process.exit(2);
+  }
+  const hub = new NodeHub({
+    host: process.env.HUB_HOST ?? "127.0.0.1",
+    port: Number(process.env.HUB_PORT ?? "8765"),
+    hubAuthToken,
+    deviceEnrollToken,
+    publicWsUrl: process.env.PUBLIC_WS_URL,
+    runtime: loadRuntimeFromEnv(),
+  });
+  hub.listen().then(({ host, port }) => {
+    console.log(`[adb-gw-hub] Listening on http://${host}:${port} (WSS: /agent/ws, MCP: /mcp)`);
+  });
+}

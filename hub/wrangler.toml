@@ -1,0 +1,19 @@
+name = "adb-gateway-hub"
+main = "src/cloudflare/worker.ts"
+compatibility_date = "2025-03-01"
+
+[durable_objects]
+bindings = [
+  { name = "HUB", class_name = "HubDurableObject" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["HubDurableObject"]
+
+[vars]
+ADB_GW_GUARDRAIL_MODE = "off"
+ADB_GW_PREFERRED_DISPLAY = "virtual"
+# Set secrets via:
+#   wrangler secret put HUB_AUTH_TOKEN
+#   wrangler secret put DEVICE_ENROLL_TOKEN

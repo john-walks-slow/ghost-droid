@@ -1,0 +1,163 @@
+package dev.adbgateway.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
+import android.os.IBinder
+import dev.adbgateway.AdbGatewayApp
+import dev.adbgateway.R
+import dev.adbgateway.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+
+class GatewayForegroundService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopGateway()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val notif = buildNotification("Connecting to Hub...")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        } else {
+            startForeground(NOTIFICATION_ID, notif)
+        }
+        startGateway()
+        return START_STICKY
+    }
+
+    private fun startGateway() {
+        val app = AdbGatewayApp.instance
+        val cfg = app.configStore.config.value
+        _running.value = true
+
+        scope.launch(Dispatchers.IO) {
+            app.shizukuManager.refreshState()
+            app.wssClient.start(cfg)
+        }
+        registerNetworkCallback()
+
+        scope.launch {
+            combine(
+                app.shizukuManager.state,
+                app.wssClient.state,
+                app.configStore.config
+            ) { shizuku, wss, c ->
+                "${c.deviceName} · Shizuku: ${shizuku.name} · Hub: ${wss.name}"
+            }.collect { summary ->
+                val nm = getSystemService(NotificationManager::class.java)
+                nm.notify(NOTIFICATION_ID, buildNotification(summary))
+            }
+        }
+    }
+
+    private fun stopGateway() {
+        val app = AdbGatewayApp.instance
+        unregisterNetworkCallback()
+        runCatching { app.wssClient.stop() }
+        _running.value = false
+        app.auditLog.add("SYS", "Gateway stopped")
+    }
+
+    private fun registerNetworkCallback() {
+        unregisterNetworkCallback()
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        connectivityManager = cm
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                AdbGatewayApp.instance.wssClient.reconnectNow()
+            }
+        }
+        networkCallback = cb
+        runCatching { cm.registerNetworkCallback(req, cb) }
+    }
+
+    private fun unregisterNetworkCallback() {
+        networkCallback?.let { cb ->
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
+    }
+
+    private fun createChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "ADB Gateway Service",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(statusText: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 1, Intent(this, GatewayForegroundService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_tile_gateway)
+            .setContentTitle("ADB Gateway v0.3.0")
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(Notification.Action.Builder(null, "Stop", stopIntent).build())
+            .build()
+    }
+
+    override fun onDestroy() {
+        stopGateway()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        private const val CHANNEL_ID = "adb_gateway_fg"
+        private const val NOTIFICATION_ID = 4201
+        const val ACTION_STOP = "dev.adbgateway.ACTION_STOP"
+
+        private val _running = MutableStateFlow(false)
+        val running: StateFlow<Boolean> = _running.asStateFlow()
+
+        fun start(context: Context) {
+            context.startForegroundService(Intent(context, GatewayForegroundService::class.java))
+        }
+
+        fun stop(context: Context) {
+            context.startService(Intent(context, GatewayForegroundService::class.java).setAction(ACTION_STOP))
+        }
+    }
+}

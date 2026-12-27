@@ -1,0 +1,21 @@
+[Unit]
+Description=Android ADB Gateway Unified Hub v0.3 (Reverse WSS + Streamable HTTP MCP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=adb-gw
+Group=adb-gw
+WorkingDirectory=/opt/adb-gw-hub/hub
+EnvironmentFile=/etc/adb-gw-hub/hub.env
+ExecStart=/usr/bin/node /opt/adb-gw-hub/hub/dist/node/server.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/etc/adb-gw-hub
+
+[Install]
+WantedBy=multi-user.target

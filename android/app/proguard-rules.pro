@@ -1,0 +1,4 @@
+-keep class dev.adbgateway.IShellService** { *; }
+-keep class dev.adbgateway.shizuku.ShizukuShellService { *; }
+-keep class rikka.shizuku.** { *; }
+-keep class io.github.muntashirakon.adb.** { *; }
