@@ -1,15 +1,15 @@
 package dev.adbgateway.ui.screens
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,23 +22,30 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -49,25 +56,24 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.adbgateway.AdbGatewayApp
-import dev.adbgateway.ui.theme.CopyIcon
-import dev.adbgateway.ui.theme.GhostColors
-import dev.adbgateway.ui.theme.GhostSectionCard
+import dev.adbgateway.config.CapabilityId
+import dev.adbgateway.ui.theme.GhostGroupDivider
 import dev.adbgateway.ui.theme.GhostShapes
 import dev.adbgateway.ui.theme.PairingCodeDialog
+import dev.adbgateway.ui.theme.SettingsGroupCard
+import dev.adbgateway.ui.theme.SettingsSectionHeader
 import dev.adbgateway.ui.theme.copyToClipboard
-import dev.adbgateway.ui.theme.ghostTextFieldColors
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     snackbarHostState: SnackbarHostState,
@@ -78,6 +84,7 @@ fun SettingsScreen(
     val ctx = LocalContext.current
     val app = AdbGatewayApp.instance
     val scope = rememberCoroutineScope()
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     val cfg by app.configStore.config.collectAsState()
     val logs by app.auditLog.entries.collectAsState()
@@ -95,6 +102,23 @@ fun SettingsScreen(
     var deviceToken by remember(cfg.deviceToken) { mutableStateOf(cfg.deviceToken) }
 
     var expandLogs by remember { mutableStateOf(false) }
+    var pendingCapabilityPermission by remember { mutableStateOf<CapabilityId?>(null) }
+
+    val capabilityPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val cap = pendingCapabilityPermission
+        pendingCapabilityPermission = null
+        if (cap != null) {
+            if (granted) {
+                app.configStore.setCapability(cap, true)
+                scope.launch { snackbarHostState.showSnackbar("已开启「${cap.displayName}」") }
+            } else {
+                app.configStore.setCapability(cap, false)
+                scope.launch { snackbarHostState.showSnackbar("未授予权限，无法开启「${cap.displayName}」") }
+            }
+        }
+    }
 
     LaunchedEffect(autoExpandLogs) {
         if (autoExpandLogs) {
@@ -103,336 +127,134 @@ fun SettingsScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 4.dp)) {
-            Text(
-                text = "设置",
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Bold,
-                color = GhostColors.TextPrimary
-            )
-            Text(
-                text = "设备身份、连接通道与安全护栏",
-                fontSize = 12.sp,
-                color = GhostColors.TextSecondary
+    Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = MaterialTheme.colorScheme.surface,
+        topBar = {
+            LargeTopAppBar(
+                title = { Text("设置") },
+                scrollBehavior = scrollBehavior
             )
         }
+    ) { pad ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(pad)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // Section 1: 能力开关 (Capabilities)
+            SettingsSectionHeader("能力开关")
+            SettingsGroupCard {
+                val capabilities = CapabilityId.entries
+                capabilities.forEachIndexed { index, cap ->
+                    val available = cap.isAvailableOnDevice()
+                    val isPlaceholder = cap.tools.isEmpty()
+                    val switchEnabled = available && !isPlaceholder
+                    val checked = switchEnabled && cfg.capabilities.isEnabled(cap)
 
-        // Group 1: Device Identity & Guardrails
-        GhostSectionCard {
-            Text("设备身份与护栏", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = GhostColors.TextPrimary)
-
-            OutlinedTextField(
-                value = deviceName,
-                onValueChange = { deviceName = it },
-                label = { Text("设备标识名称") },
-                singleLine = true,
-                shape = GhostShapes.Input,
-                colors = ghostTextFieldColors(),
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = {
-                        app.configStore.save(cfg.copy(deviceName = deviceName.trim().ifBlank { cfg.deviceName }))
-                        scope.launch { snackbarHostState.showSnackbar("已保存设备名称") }
-                    },
-                    shape = GhostShapes.Pill,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = GhostColors.Primary,
-                        contentColor = GhostColors.OnPrimary
-                    ),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("保存名称", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    onClick = {
-                        app.configStore.resetDefaultDeviceName()
-                        deviceName = app.configStore.config.value.deviceName
-                        scope.launch { snackbarHostState.showSnackbar("已重置为系统设备名") }
-                    },
-                    shape = GhostShapes.Pill,
-                    border = BorderStroke(1.dp, GhostColors.SurfaceStroke)
-                ) {
-                    Text("重置为系统设备名", fontSize = 12.sp, color = GhostColors.TextPrimary)
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("安全护栏策略", fontSize = 12.sp, color = GhostColors.TextSecondary)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf("off" to "off", "standard" to "standard", "strict" to "strict").forEach { (mode, label) ->
-                        val selected = cfg.guardrailPolicy == mode
-                        FilterChip(
-                            selected = selected,
-                            onClick = { app.configStore.save(cfg.copy(guardrailPolicy = mode)) },
-                            shape = GhostShapes.Pill,
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = GhostColors.Primary.copy(alpha = 0.2f),
-                                selectedLabelColor = GhostColors.Primary,
-                                containerColor = GhostColors.SurfaceContainerHigh,
-                                labelColor = GhostColors.TextSecondary
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = selected,
-                                borderColor = GhostColors.SurfaceStroke,
-                                selectedBorderColor = GhostColors.Primary.copy(alpha = 0.6f)
-                            ),
-                            label = { Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("开机自启", fontSize = 14.sp, color = GhostColors.TextPrimary)
-                    Text("系统重启后自动拉起前台服务", fontSize = 11.sp, color = GhostColors.TextSecondary)
-                }
-                Switch(
-                    checked = cfg.autoStartOnBoot,
-                    onCheckedChange = { app.configStore.save(cfg.copy(autoStartOnBoot = it)) },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = GhostColors.OnPrimary,
-                        checkedTrackColor = GhostColors.Primary
-                    )
-                )
-            }
-
-            OutlinedButton(
-                onClick = {
-                    val pm = ctx.getSystemService(PowerManager::class.java)
-                    if (pm != null && !pm.isIgnoringBatteryOptimizations(ctx.packageName)) {
-                        ctx.startActivity(
-                            Intent(
-                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${ctx.packageName}")
+                    ListItem(
+                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                        leadingContent = {
+                            Icon(
+                                imageVector = if (cap.isHighRisk) Icons.Rounded.Warning else Icons.Rounded.Build,
+                                contentDescription = null,
+                                tint = when {
+                                    !switchEnabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                    cap.isHighRisk -> MaterialTheme.colorScheme.error
+                                    checked -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
                             )
-                        )
-                    } else {
-                        scope.launch { snackbarHostState.showSnackbar("当前已忽略电池优化") }
-                    }
-                },
-                shape = GhostShapes.Pill,
-                border = BorderStroke(1.dp, GhostColors.SurfaceStroke),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("忽略电池优化（后台保活）", fontSize = 12.sp, color = GhostColors.TextPrimary)
-            }
-        }
+                        },
+                        headlineContent = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = cap.displayName,
+                                    color = if (switchEnabled) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                                when {
+                                    !available -> {
+                                        Text(
+                                            text = "需 Android 16+",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
 
-        // Group 2: LAN Direct MCP Server
-        GhostSectionCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("局域网直连 (/mcp)", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = GhostColors.TextPrimary)
-                    Text("零电脑依赖，本机暴露 Streamable HTTP MCP", fontSize = 11.sp, color = GhostColors.TextSecondary)
-                }
-                Switch(
-                    checked = cfg.lanEnabled,
-                    onCheckedChange = { app.configStore.save(cfg.copy(lanEnabled = it)) },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color(0xFF032319),
-                        checkedTrackColor = GhostColors.Tertiary
-                    )
-                )
-            }
+                                    isPlaceholder -> {
+                                        Text(
+                                            text = "即将开放",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = lanPortText,
-                    onValueChange = { lanPortText = it.filter { ch -> ch.isDigit() }.take(5) },
-                    label = { Text("端口") },
-                    singleLine = true,
-                    shape = GhostShapes.Input,
-                    colors = ghostTextFieldColors(),
-                    modifier = Modifier.weight(1f)
-                )
-                Button(
-                    onClick = {
-                        val parsed = lanPortText.toIntOrNull()?.takeIf { it in 1024..65535 }
-                        if (parsed == null) {
-                            scope.launch { snackbarHostState.showSnackbar("端口需在 1024–65535 之间") }
-                        } else {
-                            app.configStore.save(cfg.copy(lanPort = parsed))
-                            scope.launch { snackbarHostState.showSnackbar("已保存端口：$parsed") }
+                                    cap.isHighRisk -> {
+                                        Text(
+                                            text = "高风险",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        supportingContent = {
+                            Text(
+                                text = cap.subtitle,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        trailingContent = {
+                            Switch(
+                                checked = checked,
+                                enabled = switchEnabled,
+                                onCheckedChange = { wantEnabled ->
+                                    if (!switchEnabled) return@Switch
+                                    val perm = cap.androidPermission
+                                    if (wantEnabled && perm != null &&
+                                        ctx.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        pendingCapabilityPermission = cap
+                                        capabilityPermissionLauncher.launch(perm)
+                                    } else {
+                                        app.configStore.setCapability(cap, wantEnabled)
+                                    }
+                                }
+                            )
                         }
-                    },
-                    shape = GhostShapes.Pill,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = GhostColors.SurfaceContainerHigh,
-                        contentColor = GhostColors.TextPrimary
                     )
-                ) {
-                    Text("应用端口", fontSize = 12.sp)
+                    if (index < capabilities.lastIndex) {
+                        GhostGroupDivider()
+                    }
                 }
             }
 
-            // Masked LAN Token box
-            Surface(
-                shape = GhostShapes.Input,
-                color = GhostColors.SurfaceContainerHigh.copy(alpha = 0.65f),
-                border = BorderStroke(1.dp, GhostColors.SurfaceStroke),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
+            // Section 2: 设备与启动
+            SettingsSectionHeader("设备与启动")
+            SettingsGroupCard {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("LAN Bearer Token", fontSize = 11.sp, color = GhostColors.TextMuted)
-                        Text(
-                            text = if (revealLanToken) {
-                                cfg.lanToken.ifBlank { "未生成" }
-                            } else {
-                                if (cfg.lanToken.length > 8) "${cfg.lanToken.take(4)}••••••••${cfg.lanToken.takeLast(4)}" else "••••••••"
-                            },
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = GhostColors.Primary
-                        )
-                    }
-                    TextButton(onClick = { revealLanToken = !revealLanToken }) {
-                        Text(if (revealLanToken) "隐藏" else "显示", fontSize = 12.sp, color = GhostColors.TextSecondary)
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = {
-                        val snippet = app.lanMcpServer.buildClientConfigSnippet(cfg)
-                        copyToClipboard(ctx, "GhostDroid MCP JSON", snippet)
-                        scope.launch { snackbarHostState.showSnackbar("已复制 MCP JSON 配置") }
-                    },
-                    shape = GhostShapes.Pill,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = GhostColors.Primary.copy(alpha = 0.16f),
-                        contentColor = GhostColors.Primary
-                    ),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    CopyIcon(color = GhostColors.Primary, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("复制 MCP JSON", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                }
-                OutlinedButton(
-                    onClick = {
-                        app.configStore.regenerateLanToken()
-                        scope.launch { snackbarHostState.showSnackbar("已轮换 LAN Token") }
-                    },
-                    shape = GhostShapes.Pill,
-                    border = BorderStroke(1.dp, GhostColors.Amber.copy(alpha = 0.45f))
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = null,
-                        tint = GhostColors.Amber,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text("轮换 Token", fontSize = 12.sp, color = GhostColors.Amber)
-                }
-            }
-        }
-
-        // Group 3: Remote Hub Pairing
-        GhostSectionCard {
-            Text("远程 Hub 配对", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = GhostColors.TextPrimary)
-            Text(
-                text = if (cfg.isRemoteConfigured()) "已绑定：${cfg.hubWsUrl}" else "尚未绑定远程 Hub",
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                color = if (cfg.isRemoteConfigured()) GhostColors.Tertiary else GhostColors.TextSecondary
-            )
-            Button(
-                onClick = {
-                    pairingError = null
-                    showPairingDialog = true
-                },
-                shape = GhostShapes.Pill,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = GhostColors.Secondary,
-                    contentColor = Color.White
-                ),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("6 位配对码快速绑定", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-            }
-
-            // Collapsible advanced manual config
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(GhostShapes.Input)
-                    .clickable { expandAdvancedRemote = !expandAdvancedRemote }
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("高级：手动配置 Hub WS URL / Token", fontSize = 12.sp, color = GhostColors.TextSecondary)
-                Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = GhostColors.TextSecondary,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-
-            AnimatedVisibility(visible = expandAdvancedRemote) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
-                        value = hubWsUrl,
-                        onValueChange = { hubWsUrl = it },
-                        label = { Text("Hub WSS 地址") },
+                        value = deviceName,
+                        onValueChange = { deviceName = it },
+                        label = { Text("设备标识名称") },
                         singleLine = true,
-                        shape = GhostShapes.Input,
-                        colors = ghostTextFieldColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = deviceToken,
-                        onValueChange = { deviceToken = it },
-                        label = { Text("Device Token") },
-                        singleLine = true,
-                        shape = GhostShapes.Input,
-                        visualTransformation = PasswordVisualTransformation(),
-                        colors = ghostTextFieldColors(),
                         modifier = Modifier.fillMaxWidth()
                     )
                     Row(
@@ -442,120 +264,357 @@ fun SettingsScreen(
                         Button(
                             onClick = {
                                 app.configStore.save(
-                                    cfg.copy(
-                                        hubWsUrl = hubWsUrl.trim(),
-                                        deviceToken = deviceToken.trim()
-                                    )
+                                    cfg.copy(deviceName = deviceName.trim().ifBlank { cfg.deviceName })
                                 )
-                                scope.launch { snackbarHostState.showSnackbar("已保存远程 Hub 配置") }
+                                scope.launch { snackbarHostState.showSnackbar("已保存设备名称") }
                             },
-                            shape = GhostShapes.Pill,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = GhostColors.Primary,
-                                contentColor = GhostColors.OnPrimary
-                            ),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("保存", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("保存名称")
                         }
-                        OutlinedButton(
+                        FilledTonalButton(
                             onClick = {
-                                copyToClipboard(ctx, "adbgw", cfg.toPairingUri())
-                                scope.launch { snackbarHostState.showSnackbar("已复制配对 URI") }
-                            },
-                            shape = GhostShapes.Pill,
-                            border = BorderStroke(1.dp, GhostColors.SurfaceStroke)
+                                app.configStore.resetDefaultDeviceName()
+                                deviceName = app.configStore.config.value.deviceName
+                                scope.launch { snackbarHostState.showSnackbar("已重置为系统设备名") }
+                            }
                         ) {
-                            Text("复制 URI", fontSize = 12.sp, color = GhostColors.TextPrimary)
+                            Text("重置为系统设备名")
                         }
                     }
-                }
-            }
-        }
 
-        // Group 4: Audit Log & Onboarding
-        GhostSectionCard {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { expandLogs = !expandLogs },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
                     Text(
-                        text = "审计日志 (${logs.size})",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = GhostColors.TextPrimary
+                        text = "安全护栏策略",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Text(
-                        text = if (expandLogs) "点击收起完整指令记录" else "点击展开查看完整日志",
-                        fontSize = 11.sp,
-                        color = GhostColors.TextSecondary
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (logs.isNotEmpty()) {
-                        TextButton(onClick = { app.auditLog.clear() }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Delete,
-                                contentDescription = "清空",
-                                tint = GhostColors.Error,
-                                modifier = Modifier.size(16.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("off", "standard", "strict").forEach { mode ->
+                            FilterChip(
+                                selected = cfg.guardrailPolicy == mode,
+                                onClick = { app.configStore.save(cfg.copy(guardrailPolicy = mode)) },
+                                label = { Text(mode) },
+                                modifier = Modifier.weight(1f)
                             )
-                            Spacer(Modifier.width(4.dp))
-                            Text("清空", fontSize = 12.sp, color = GhostColors.Error)
                         }
                     }
                 }
+                GhostGroupDivider()
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("开机自启") },
+                    supportingContent = { Text("系统重启后自动拉起前台服务") },
+                    trailingContent = {
+                        Switch(
+                            checked = cfg.autoStartOnBoot,
+                            onCheckedChange = { app.configStore.save(cfg.copy(autoStartOnBoot = it)) }
+                        )
+                    }
+                )
+                GhostGroupDivider()
+                ListItem(
+                    modifier = Modifier.clickable {
+                        val pm = ctx.getSystemService(PowerManager::class.java)
+                        if (pm != null && !pm.isIgnoringBatteryOptimizations(ctx.packageName)) {
+                            ctx.startActivity(
+                                Intent(
+                                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    Uri.parse("package:${ctx.packageName}")
+                                )
+                            )
+                        } else {
+                            scope.launch { snackbarHostState.showSnackbar("当前已忽略电池优化") }
+                        }
+                    },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("忽略电池优化") },
+                    supportingContent = { Text("减少系统后台回收，提升常驻稳定性") },
+                    trailingContent = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null
+                        )
+                    }
+                )
             }
 
-            AnimatedVisibility(visible = expandLogs) {
-                Column(
+            // Section 3: 局域网直连
+            SettingsSectionHeader("局域网直连")
+            SettingsGroupCard {
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("启用局域网直连 (/mcp)") },
+                    supportingContent = { Text("本机暴露 Streamable HTTP MCP，零电脑依赖") },
+                    trailingContent = {
+                        Switch(
+                            checked = cfg.lanEnabled,
+                            onCheckedChange = { app.configStore.save(cfg.copy(lanEnabled = it)) }
+                        )
+                    }
+                )
+                GhostGroupDivider()
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(GhostShapes.Input)
-                        .background(GhostColors.SurfaceBase)
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (logs.isEmpty()) {
-                        Text("暂无日志", fontSize = 12.sp, color = GhostColors.TextMuted)
-                    } else {
-                        logs.asReversed().forEach { entry ->
-                            Text(
-                                text = "[${entry.timestamp}] ${entry.tag}: ${entry.message}",
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = if (entry.isError) GhostColors.Error else GhostColors.TextSecondary
-                            )
+                    OutlinedTextField(
+                        value = lanPortText,
+                        onValueChange = { lanPortText = it.filter { ch -> ch.isDigit() }.take(5) },
+                        label = { Text("端口") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            val parsed = lanPortText.toIntOrNull()?.takeIf { it in 1024..65535 }
+                            if (parsed == null) {
+                                scope.launch { snackbarHostState.showSnackbar("端口需在 1024–65535 之间") }
+                            } else {
+                                app.configStore.save(cfg.copy(lanPort = parsed))
+                                scope.launch { snackbarHostState.showSnackbar("已保存端口：$parsed") }
+                            }
+                        }
+                    ) {
+                        Text("应用")
+                    }
+                }
+                GhostGroupDivider()
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("LAN Bearer Token") },
+                    supportingContent = {
+                        Text(
+                            text = if (revealLanToken) {
+                                cfg.lanToken.ifBlank { "未生成" }
+                            } else {
+                                if (cfg.lanToken.length > 8) {
+                                    "${cfg.lanToken.take(4)}••••••••${cfg.lanToken.takeLast(4)}"
+                                } else {
+                                    "••••••••"
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                        )
+                    },
+                    trailingContent = {
+                        TextButton(onClick = { revealLanToken = !revealLanToken }) {
+                            Text(if (revealLanToken) "隐藏" else "显示")
+                        }
+                    }
+                )
+                GhostGroupDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            val snippet = app.lanMcpServer.buildClientConfigSnippet(cfg)
+                            copyToClipboard(ctx, "GhostDroid MCP JSON", snippet)
+                            scope.launch { snackbarHostState.showSnackbar("已复制 MCP JSON 配置") }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("复制 MCP JSON")
+                    }
+                    TextButton(
+                        onClick = {
+                            app.configStore.regenerateLanToken()
+                            scope.launch { snackbarHostState.showSnackbar("已轮换 LAN Token") }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("轮换 Token")
+                    }
+                }
+            }
+
+            // Section 4: 远程配对
+            SettingsSectionHeader("远程配对")
+            SettingsGroupCard {
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    leadingContent = {
+                        Icon(imageVector = Icons.Rounded.Lock, contentDescription = null)
+                    },
+                    headlineContent = { Text("远程 Hub") },
+                    supportingContent = {
+                        Text(
+                            text = if (cfg.isRemoteConfigured()) "已绑定：${cfg.hubWsUrl}" else "尚未绑定远程 Hub",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    trailingContent = {
+                        FilledTonalButton(
+                            onClick = {
+                                pairingError = null
+                                showPairingDialog = true
+                            }
+                        ) {
+                            Text("配对码")
+                        }
+                    }
+                )
+                GhostGroupDivider()
+                ListItem(
+                    modifier = Modifier.clickable { expandAdvancedRemote = !expandAdvancedRemote },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("手动配置 WS URL / Token") },
+                    supportingContent = { Text(if (expandAdvancedRemote) "点击收起" else "高级选项") },
+                    trailingContent = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null
+                        )
+                    }
+                )
+                AnimatedVisibility(visible = expandAdvancedRemote) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = hubWsUrl,
+                            onValueChange = { hubWsUrl = it },
+                            label = { Text("Hub WSS 地址") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = deviceToken,
+                            onValueChange = { deviceToken = it },
+                            label = { Text("Device Token") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    app.configStore.save(
+                                        cfg.copy(
+                                            hubWsUrl = hubWsUrl.trim(),
+                                            deviceToken = deviceToken.trim()
+                                        )
+                                    )
+                                    scope.launch { snackbarHostState.showSnackbar("已保存远程 Hub 配置") }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("保存")
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    copyToClipboard(ctx, "adbgw", cfg.toPairingUri())
+                                    scope.launch { snackbarHostState.showSnackbar("已复制配对 URI") }
+                                }
+                            ) {
+                                Text("复制 URI")
+                            }
                         }
                     }
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(GhostColors.SurfaceStroke)
-            )
-
-            OutlinedButton(
-                onClick = {
-                    app.configStore.save(cfg.copy(onboardingCompleted = false))
-                    onReopenOnboarding()
-                },
-                shape = GhostShapes.Pill,
-                border = BorderStroke(1.dp, GhostColors.Primary.copy(alpha = 0.45f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("重新打开新手引导", fontSize = 13.sp, color = GhostColors.Primary, fontWeight = FontWeight.SemiBold)
+            // Section 5: 日志与引导
+            SettingsSectionHeader("日志与引导")
+            SettingsGroupCard {
+                ListItem(
+                    modifier = Modifier.clickable { expandLogs = !expandLogs },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    leadingContent = {
+                        Icon(imageVector = Icons.Rounded.Info, contentDescription = null)
+                    },
+                    headlineContent = { Text("审计日志 (${logs.size})") },
+                    supportingContent = { Text(if (expandLogs) "点击收起完整记录" else "点击展开查看完整日志") },
+                    trailingContent = {
+                        if (logs.isNotEmpty()) {
+                            TextButton(onClick = { app.auditLog.clear() }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Delete,
+                                    contentDescription = "清空",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("清空", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                )
+                AnimatedVisibility(visible = expandLogs) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        shape = GhostShapes.InnerCard,
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (logs.isEmpty()) {
+                                Text(
+                                    text = "暂无日志",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                logs.asReversed().forEach { entry ->
+                                    Text(
+                                        text = "[${entry.timestamp}] ${entry.tag}: ${entry.message}",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = if (entry.isError) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                GhostGroupDivider()
+                ListItem(
+                    modifier = Modifier.clickable {
+                        app.configStore.save(cfg.copy(onboardingCompleted = false))
+                        onReopenOnboarding()
+                    },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("重新打开新手引导") },
+                    trailingContent = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null
+                        )
+                    }
+                )
             }
-        }
 
-        Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(16.dp))
+        }
     }
 
     if (showPairingDialog) {
