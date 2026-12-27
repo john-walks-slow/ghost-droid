@@ -16,7 +16,9 @@ data class GatewayConfig(
     val deviceName: String = "",
     val deviceToken: String = "",
     val autoStartOnBoot: Boolean = false,
+    @Deprecated("Replaced by capabilities matrix in v0.4.1; kept for legacy JSON deserialization")
     val guardrailPolicy: String = "off", // off | standard | strict
+    val capabilities: CapabilityToggles = CapabilityToggles(),
     val lanEnabled: Boolean = false,
     val lanPort: Int = 8765,
     val lanToken: String = "",
@@ -80,6 +82,13 @@ class GatewayConfigStore(context: Context) {
     fun save(updated: GatewayConfig) {
         prefs.edit().putString("config_json", json.encodeToString(updated)).apply()
         _config.value = updated
+    }
+
+    fun setCapability(id: CapabilityId, enabled: Boolean): GatewayConfig {
+        val current = _config.value
+        val updated = current.copy(capabilities = current.capabilities.withEnabled(id, enabled))
+        save(updated)
+        return updated
     }
 
     fun regenerateLanToken(): GatewayConfig {
