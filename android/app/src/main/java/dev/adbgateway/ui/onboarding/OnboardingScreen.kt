@@ -258,22 +258,7 @@ private fun StepWelcome() {
         }
     }
 
-    SettingsGroupCard {
-        NumberedStepRow(
-            number = "1",
-            text = "在「设置 → 能力开关」选择要开放给 AI 的能力（虚拟屏操控、AppFunctions、传感器等）。"
-        )
-        GhostGroupDivider()
-        NumberedStepRow(
-            number = "2",
-            text = "在主页选择「局域网直连（同 Wi-Fi 免服务器）」或「远程中转（通过自建中转服务 Hub 跨网连接与多设备聚合）」。"
-        )
-        GhostGroupDivider()
-        NumberedStepRow(
-            number = "3",
-            text = "复制连接配置到你的 AI 客户端即可开始。"
-        )
-    }
+
 }
 
 @Composable

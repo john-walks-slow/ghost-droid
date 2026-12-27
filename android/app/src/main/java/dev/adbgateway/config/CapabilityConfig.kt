@@ -10,7 +10,7 @@ enum class CapabilityId(
     val subtitle: String,
     val tools: List<String>,
     val defaultEnabled: Boolean,
-    val androidPermission: String? = null,
+    val androidPermissions: List<String> = emptyList(),
     val minApiLevel: Int = 29,
     val isHighRisk: Boolean = false
 ) {
@@ -52,21 +52,21 @@ enum class CapabilityId(
         subtitle = "读取一次性位置快照与设备传感器列表/读数",
         tools = listOf("location_get", "sensors_read"),
         defaultEnabled = false,
-        androidPermission = Manifest.permission.ACCESS_COARSE_LOCATION
+        androidPermissions = listOf(Manifest.permission.ACCESS_COARSE_LOCATION)
     ),
     CAMERA(
         displayName = "相机抓拍",
         subtitle = "按需调用相机拍摄单张压缩照片",
         tools = listOf("camera_capture"),
         defaultEnabled = false,
-        androidPermission = Manifest.permission.CAMERA
+        androidPermissions = listOf(Manifest.permission.CAMERA)
     ),
     CONTACTS_SMS(
-        displayName = "通讯录与短信草稿",
-        subtitle = "只读检索联系人与拉起短信草稿（需人工确认发送）",
-        tools = listOf("contacts_search", "sms_compose"),
+        displayName = "通讯录与短信",
+        subtitle = "检索联系人并直接发送短信",
+        tools = listOf("contacts_search", "sms_send"),
         defaultEnabled = false,
-        androidPermission = Manifest.permission.READ_CONTACTS
+        androidPermissions = listOf(Manifest.permission.READ_CONTACTS, Manifest.permission.SEND_SMS)
     );
 
     fun isAvailableOnDevice(): Boolean = Build.VERSION.SDK_INT >= minApiLevel
@@ -113,7 +113,7 @@ data class CapabilityToggles(
         "file_transfer", "push_file", "pull_file" -> CapabilityId.FILES
         "location_get", "sensors_read" -> CapabilityId.LOCATION_SENSORS
         "camera_capture" -> CapabilityId.CAMERA
-        "contacts_search", "sms_compose" -> CapabilityId.CONTACTS_SMS
+        "contacts_search", "sms_send" -> CapabilityId.CONTACTS_SMS
         else -> null
     }
 

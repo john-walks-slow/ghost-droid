@@ -41,9 +41,18 @@ import dev.adbgateway.ui.onboarding.OnboardingScreen
 import dev.adbgateway.ui.screens.AppFunctionsScreen
 import dev.adbgateway.ui.screens.DisplayScreen
 import dev.adbgateway.ui.screens.HomeScreen
+import dev.adbgateway.ui.screens.LanConfigScreen
+import dev.adbgateway.ui.screens.RemoteConfigScreen
 import dev.adbgateway.ui.screens.SettingsScreen
 import dev.adbgateway.ui.theme.DisplayTabIcon
 import dev.adbgateway.ui.theme.GhostTheme
+
+private enum class ActiveSubPage {
+    NONE,
+    LAN_CONFIG,
+    REMOTE_CONFIG,
+    APP_FUNCTIONS
+}
 
 class MainActivity : ComponentActivity() {
     private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -91,12 +100,12 @@ private fun GhostDroidRoot() {
     var selectedTab by remember { mutableIntStateOf(0) }
     var forceOnboarding by remember { mutableStateOf(false) }
     var autoExpandLogs by remember { mutableStateOf(false) }
-    var showAppFunctions by remember { mutableStateOf(false) }
+    var activeSubPage by remember { mutableStateOf(ActiveSubPage.NONE) }
 
     val showOnboarding = forceOnboarding || !cfg.onboardingCompleted
 
-    BackHandler(enabled = !showOnboarding && showAppFunctions) {
-        showAppFunctions = false
+    BackHandler(enabled = !showOnboarding && activeSubPage != ActiveSubPage.NONE) {
+        activeSubPage = ActiveSubPage.NONE
     }
 
     Crossfade(
@@ -118,7 +127,7 @@ private fun GhostDroidRoot() {
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 bottomBar = {
-                    if (!showAppFunctions) {
+                    if (activeSubPage == ActiveSubPage.NONE) {
                         NavigationBar {
                             NavigationBarItem(
                                 selected = selectedTab == 0,
@@ -151,38 +160,48 @@ private fun GhostDroidRoot() {
                         .fillMaxSize()
                         .padding(pad)
                 ) {
-                    if (showAppFunctions) {
-                        AppFunctionsScreen(
+                    when (activeSubPage) {
+                        ActiveSubPage.LAN_CONFIG -> LanConfigScreen(
                             snackbarHostState = snackbarHostState,
-                            onBack = { showAppFunctions = false }
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
                         )
-                    } else {
-                        Crossfade(
-                            targetState = selectedTab,
-                            animationSpec = tween(180),
-                            label = "tabSwitch"
-                        ) { tab ->
-                            when (tab) {
-                                0 -> HomeScreen(
-                                    snackbarHostState = snackbarHostState,
-                                    onNavigateToDisplay = { selectedTab = 1 },
-                                    onNavigateToCapabilities = { selectedTab = 2 },
-                                    onNavigateToAppFunctions = { showAppFunctions = true },
-                                    onNavigateToSettingsLogs = {
-                                        autoExpandLogs = true
-                                        selectedTab = 2
-                                    }
-                                )
 
-                                1 -> DisplayScreen(snackbarHostState = snackbarHostState)
+                        ActiveSubPage.REMOTE_CONFIG -> RemoteConfigScreen(
+                            snackbarHostState = snackbarHostState,
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
+                        )
 
-                                else -> SettingsScreen(
-                                    snackbarHostState = snackbarHostState,
-                                    autoExpandLogs = autoExpandLogs,
-                                    onLogsExpandedConsumed = { autoExpandLogs = false },
-                                    onOpenAppFunctions = { showAppFunctions = true },
-                                    onReopenOnboarding = { forceOnboarding = true }
-                                )
+                        ActiveSubPage.APP_FUNCTIONS -> AppFunctionsScreen(
+                            snackbarHostState = snackbarHostState,
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
+                        )
+
+                        ActiveSubPage.NONE -> {
+                            Crossfade(
+                                targetState = selectedTab,
+                                animationSpec = tween(180),
+                                label = "tabSwitch"
+                            ) { tab ->
+                                when (tab) {
+                                    0 -> HomeScreen(
+                                        snackbarHostState = snackbarHostState,
+                                        onNavigateToDisplay = { selectedTab = 1 },
+                                        onNavigateToCapabilities = { selectedTab = 2 },
+                                        onNavigateToAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
+                                        onOpenLanConfig = { activeSubPage = ActiveSubPage.LAN_CONFIG },
+                                        onOpenRemoteConfig = { activeSubPage = ActiveSubPage.REMOTE_CONFIG }
+                                    )
+
+                                    1 -> DisplayScreen(snackbarHostState = snackbarHostState)
+
+                                    else -> SettingsScreen(
+                                        snackbarHostState = snackbarHostState,
+                                        autoExpandLogs = autoExpandLogs,
+                                        onLogsExpandedConsumed = { autoExpandLogs = false },
+                                        onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
+                                        onReopenOnboarding = { forceOnboarding = true }
+                                    )
+                                }
                             }
                         }
                     }

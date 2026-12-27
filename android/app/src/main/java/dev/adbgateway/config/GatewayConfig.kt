@@ -20,7 +20,7 @@ data class GatewayConfig(
     val guardrailPolicy: String = "off", // off | standard | strict
     val capabilities: CapabilityToggles = CapabilityToggles(),
     val lanEnabled: Boolean = false,
-    val remoteEnabled: Boolean = true,
+    val remoteEnabled: Boolean = false,
     val lanPort: Int = 8765,
     val lanToken: String = "",
     val onboardingCompleted: Boolean = false,

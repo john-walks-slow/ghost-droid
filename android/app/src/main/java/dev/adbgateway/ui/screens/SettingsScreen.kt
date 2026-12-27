@@ -130,17 +130,18 @@ fun SettingsScreen(
     var pendingCapabilityPermission by remember { mutableStateOf<CapabilityId?>(null) }
 
     val capabilityPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
         val cap = pendingCapabilityPermission
         pendingCapabilityPermission = null
         if (cap != null) {
-            if (granted) {
+            val allGranted = results.values.all { it }
+            if (allGranted) {
                 app.configStore.setCapability(cap, true)
                 scope.launch { snackbarHostState.showSnackbar("已开启「${cap.displayName}」") }
             } else {
                 app.configStore.setCapability(cap, false)
-                scope.launch { snackbarHostState.showSnackbar("未授予权限，无法开启「${cap.displayName}」") }
+                scope.launch { snackbarHostState.showSnackbar("未授予所需权限，无法开启「${cap.displayName}」") }
             }
         }
     }
@@ -193,7 +194,6 @@ fun SettingsScreen(
                                 enabled = checked,
                                 tint = when {
                                     !switchEnabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                                    checked && cap.isHighRisk -> MaterialTheme.colorScheme.error
                                     checked -> MaterialTheme.colorScheme.primary
                                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                                 }
@@ -272,12 +272,12 @@ fun SettingsScreen(
                                     enabled = switchEnabled,
                                     onCheckedChange = { wantEnabled ->
                                         if (!switchEnabled) return@Switch
-                                        val perm = cap.androidPermission
-                                        if (wantEnabled && perm != null &&
+                                        val missingPerms = cap.androidPermissions.filter { perm ->
                                             ctx.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
-                                        ) {
+                                        }
+                                        if (wantEnabled && missingPerms.isNotEmpty()) {
                                             pendingCapabilityPermission = cap
-                                            capabilityPermissionLauncher.launch(perm)
+                                            capabilityPermissionLauncher.launch(missingPerms.toTypedArray())
                                         } else {
                                             app.configStore.setCapability(cap, wantEnabled)
                                         }
@@ -344,22 +344,8 @@ fun SettingsScreen(
                 GhostGroupDivider()
                 ListItem(
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    headlineContent = { Text("操作提示（顶部胶囊 / Toast）") },
-                    supportingContent = { Text("执行 AI 操作时简要提示当前动作") },
-                    trailingContent = {
-                        Switch(
-                            checked = cfg.actionFeedbackEnabled,
-                            onCheckedChange = { wantEnabled ->
-                                app.configStore.save(cfg.copy(actionFeedbackEnabled = wantEnabled))
-                            }
-                        )
-                    }
-                )
-                GhostGroupDivider()
-                ListItem(
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    headlineContent = { Text("预览主屏反馈") },
-                    supportingContent = { Text("立即触发一次光环与提示胶囊预览") },
+                    headlineContent = { Text("预览主屏光晕") },
+                    supportingContent = { Text("立即触发一次主屏边缘柔和光晕预览") },
                     trailingContent = {
                         TextButton(
                             onClick = {
@@ -415,24 +401,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    Text(
-                        text = "安全护栏策略",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf("off", "standard", "strict").forEach { mode ->
-                            FilterChip(
-                                selected = cfg.guardrailPolicy == mode,
-                                onClick = { app.configStore.save(cfg.copy(guardrailPolicy = mode)) },
-                                label = { Text(mode) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
+
                 }
                 GhostGroupDivider()
                 ListItem(

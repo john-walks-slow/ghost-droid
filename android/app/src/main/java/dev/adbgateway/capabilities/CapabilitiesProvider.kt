@@ -13,6 +13,7 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.provider.ContactsContract
+import android.telephony.SmsManager
 import dev.adbgateway.shizuku.ShellExecResult
 import dev.adbgateway.shizuku.ShizukuManager
 import dev.adbgateway.shizuku.ShizukuState
@@ -590,7 +591,7 @@ class CapabilitiesProvider(
         }
     }
 
-    fun composeSmsDraft(phone: String, body: String): JsonObject {
+    fun sendSms(phone: String, body: String): JsonObject {
         val cleanPhone = phone.trim()
         if (cleanPhone.isEmpty()) {
             return buildJsonObject {
@@ -599,23 +600,44 @@ class CapabilitiesProvider(
                 put("message", "Recipient phone number is required.")
             }
         }
-        return runCatching {
-            val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(cleanPhone)}")).apply {
-                putExtra("sms_body", body)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (body.isBlank()) {
+            return buildJsonObject {
+                put("ok", false)
+                put("error", "MISSING_BODY")
+                put("message", "SMS message body is required.")
             }
-            context.startActivity(intent)
+        }
+        if (context.checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+            return buildJsonObject {
+                put("ok", false)
+                put("error", "PERMISSION_REQUIRED")
+                put("message", "SEND_SMS permission is not granted. Enable 通讯录与短信 in GhostDroid Settings.")
+            }
+        }
+        return runCatching {
+            @Suppress("DEPRECATION")
+            val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                context.getSystemService(SmsManager::class.java) ?: SmsManager.getDefault()
+            } else {
+                SmsManager.getDefault()
+            }
+            val parts = smsManager.divideMessage(body)
+            if (parts.size > 1) {
+                smsManager.sendMultipartTextMessage(cleanPhone, null, parts, null, null)
+            } else {
+                smsManager.sendTextMessage(cleanPhone, null, body, null, null)
+            }
             buildJsonObject {
                 put("ok", true)
-                put("action", "draft_opened")
+                put("action", "sms_sent")
                 put("phone", cleanPhone)
+                put("parts", parts.size)
                 put("body_length", body.length)
-                put("note", "SMS draft opened for human confirmation; never sent silently.")
             }
         }.getOrElse { err ->
             buildJsonObject {
                 put("ok", false)
-                put("error", "SMS_DRAFT_FAILED")
+                put("error", "SMS_SEND_FAILED")
                 put("message", err.message ?: err.javaClass.simpleName)
             }
         }

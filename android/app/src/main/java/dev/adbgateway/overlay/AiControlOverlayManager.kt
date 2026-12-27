@@ -25,7 +25,6 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.TextView
-import android.widget.Toast
 import dev.adbgateway.config.GatewayConfigStore
 import kotlin.math.roundToInt
 
@@ -45,7 +44,6 @@ class AiControlOverlayManager(
     private var rootContainer: FrameLayout? = null
     private var haloView: HaloBorderView? = null
     private var feedbackPill: TextView? = null
-    private var fallbackToast: Toast? = null
     private var attached = false
 
     private val hideHaloRunnable = Runnable {
@@ -80,50 +78,17 @@ class AiControlOverlayManager(
         val cfg = configStore.config.value
         val canDraw = hasOverlayPermission()
         val wantHalo = cfg.overlayHaloEnabled && displayId == 0 && canDraw
-        val wantFeedback = cfg.actionFeedbackEnabled && showFeedback
-
-        if (!wantHalo && !wantFeedback) return
-
-        val cleanSummary = summary.trim().take(64).ifBlank { "执行操作" }
-        val caption = "GhostDroid · $cleanSummary"
+        if (!wantHalo) return
 
         mainHandler.post {
             runCatching {
-                if (wantHalo || (wantFeedback && canDraw)) {
-                    ensureAttached()
+                ensureAttached()
+                mainHandler.removeCallbacks(hideHaloRunnable)
+                haloView?.let { halo ->
+                    halo.visibility = View.VISIBLE
+                    halo.fadeInAndStart(HALO_FADE_IN_MS)
                 }
-                if (wantHalo) {
-                    mainHandler.removeCallbacks(hideHaloRunnable)
-                    haloView?.let { halo ->
-                        halo.visibility = View.VISIBLE
-                        halo.fadeInAndStart(HALO_FADE_IN_MS)
-                    }
-                    mainHandler.postDelayed(hideHaloRunnable, HALO_IDLE_HIDE_MS)
-                }
-                if (wantFeedback) {
-                    if (canDraw) {
-                        mainHandler.removeCallbacks(hideFeedbackRunnable)
-                        feedbackPill?.let { pill ->
-                            pill.animate().cancel()
-                            pill.text = caption
-                            if (pill.visibility != View.VISIBLE) {
-                                pill.alpha = 0f
-                                pill.visibility = View.VISIBLE
-                            }
-                            pill.animate()
-                                .alpha(1f)
-                                .setDuration(PILL_FADE_IN_MS)
-                                .setInterpolator(DecelerateInterpolator())
-                                .start()
-                        }
-                        mainHandler.postDelayed(hideFeedbackRunnable, FEEDBACK_HIDE_MS)
-                    } else {
-                        fallbackToast?.cancel()
-                        fallbackToast = Toast.makeText(appContext, caption, Toast.LENGTH_SHORT).also {
-                            it.show()
-                        }
-                    }
-                }
+                mainHandler.postDelayed(hideHaloRunnable, HALO_IDLE_HIDE_MS)
             }
         }
     }
@@ -137,8 +102,6 @@ class AiControlOverlayManager(
                 haloView?.visibility = View.GONE
                 feedbackPill?.animate()?.cancel()
                 feedbackPill?.visibility = View.GONE
-                fallbackToast?.cancel()
-                fallbackToast = null
                 if (attached && rootContainer != null) {
                     windowManager?.removeViewImmediate(rootContainer)
                 }

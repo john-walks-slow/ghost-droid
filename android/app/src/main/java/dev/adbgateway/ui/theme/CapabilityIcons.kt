@@ -9,6 +9,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -269,4 +272,74 @@ private fun DrawScope.drawContactsSms(color: Color, stroke: Stroke) {
         strokeWidth = stroke.width,
         cap = StrokeCap.Round
     )
+}
+
+
+object GhostVectors {
+    val Wifi: ImageVector by lazy {
+        ImageVector.Builder("Wifi", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(5f, 12.55f)
+                curveTo(8.8f, 9.2f, 15.2f, 9.2f, 19f, 12.55f)
+                moveTo(1.42f, 9f)
+                curveTo(7.2f, 3.8f, 16.8f, 3.8f, 22.58f, 9f)
+                moveTo(8.53f, 16.11f)
+                curveTo(10.5f, 14.4f, 13.5f, 14.4f, 15.47f, 16.11f)
+                moveTo(12f, 20f)
+                lineTo(12.01f, 20f)
+            }
+        }.build()
+    }
+
+    val Cloud: ImageVector by lazy {
+        ImageVector.Builder("Cloud", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(17.5f, 19f)
+                horizontalLineTo(9f)
+                curveTo(5.13f, 19f, 2f, 15.87f, 2f, 12f)
+                curveTo(2f, 8.4f, 4.72f, 5.44f, 8.21f, 5.05f)
+                curveTo(9.87f, 3.77f, 12.14f, 3.63f, 13.97f, 4.75f)
+                curveTo(15.53f, 5.7f, 16.5f, 7.28f, 16.71f, 9.05f)
+                horizontalLineTo(17.5f)
+                curveTo(20f, 9.05f, 22f, 11.05f, 22f, 13.55f)
+                curveTo(22f, 16.56f, 19.99f, 19f, 17.5f, 19f)
+                close()
+            }
+        }.build()
+    }
+
+    val Copy: ImageVector by lazy {
+        ImageVector.Builder("Copy", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(9f, 9f)
+                horizontalLineTo(20f)
+                verticalLineTo(20f)
+                horizontalLineTo(9f)
+                close()
+                moveTo(5f, 15f)
+                horizontalLineTo(4f)
+                verticalLineTo(4f)
+                horizontalLineTo(15f)
+                verticalLineTo(5f)
+            }
+        }.build()
+    }
 }
