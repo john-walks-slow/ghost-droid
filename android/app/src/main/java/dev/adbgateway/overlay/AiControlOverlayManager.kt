@@ -1,5 +1,7 @@
 package dev.adbgateway.overlay
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
@@ -10,6 +12,7 @@ import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.SweepGradient
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -17,14 +20,18 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
 import dev.adbgateway.config.GatewayConfigStore
+import kotlin.math.roundToInt
 
 /**
- * Non-blocking, touch-passthrough main-display AI control halo border and optional action feedback pill.
+ * Non-blocking, touch-passthrough true full-screen AI control soft feathered halo border
+ * and optional action feedback pill. Covers status bar and bottom gesture bar without insets.
  * Gracefully degrades to a concise Toast when overlay permission is missing.
  */
 class AiControlOverlayManager(
@@ -42,16 +49,29 @@ class AiControlOverlayManager(
     private var attached = false
 
     private val hideHaloRunnable = Runnable {
-        haloView?.stopAnimation()
-        haloView?.visibility = View.GONE
-        detachIfIdle()
+        val view = haloView ?: run {
+            detachIfIdle()
+            return@Runnable
+        }
+        view.fadeOutAndStop(HALO_FADE_OUT_MS) {
+            view.visibility = View.GONE
+            detachIfIdle()
+        }
     }
 
     private val hideFeedbackRunnable = Runnable {
-        feedbackPill?.animate()?.alpha(0f)?.setDuration(220L)?.withEndAction {
-            feedbackPill?.visibility = View.GONE
-            detachIfIdle()
-        }?.start()
+        feedbackPill?.let { pill ->
+            pill.animate().cancel()
+            pill.animate()
+                .alpha(0f)
+                .setDuration(PILL_FADE_OUT_MS)
+                .setInterpolator(AccelerateDecelerateInterpolator())
+                .withEndAction {
+                    pill.visibility = View.GONE
+                    detachIfIdle()
+                }
+                .start()
+        } ?: detachIfIdle()
     }
 
     fun hasOverlayPermission(): Boolean = Settings.canDrawOverlays(appContext)
@@ -74,8 +94,10 @@ class AiControlOverlayManager(
                 }
                 if (wantHalo) {
                     mainHandler.removeCallbacks(hideHaloRunnable)
-                    haloView?.visibility = View.VISIBLE
-                    haloView?.startAnimation()
+                    haloView?.let { halo ->
+                        halo.visibility = View.VISIBLE
+                        halo.fadeInAndStart(HALO_FADE_IN_MS)
+                    }
                     mainHandler.postDelayed(hideHaloRunnable, HALO_IDLE_HIDE_MS)
                 }
                 if (wantFeedback) {
@@ -84,8 +106,15 @@ class AiControlOverlayManager(
                         feedbackPill?.let { pill ->
                             pill.animate().cancel()
                             pill.text = caption
-                            pill.alpha = 1f
-                            pill.visibility = View.VISIBLE
+                            if (pill.visibility != View.VISIBLE) {
+                                pill.alpha = 0f
+                                pill.visibility = View.VISIBLE
+                            }
+                            pill.animate()
+                                .alpha(1f)
+                                .setDuration(PILL_FADE_IN_MS)
+                                .setInterpolator(DecelerateInterpolator())
+                                .start()
                         }
                         mainHandler.postDelayed(hideFeedbackRunnable, FEEDBACK_HIDE_MS)
                     } else {
@@ -104,7 +133,7 @@ class AiControlOverlayManager(
             mainHandler.removeCallbacks(hideHaloRunnable)
             mainHandler.removeCallbacks(hideFeedbackRunnable)
             runCatching {
-                haloView?.stopAnimation()
+                haloView?.stopImmediately()
                 haloView?.visibility = View.GONE
                 feedbackPill?.animate()?.cancel()
                 feedbackPill?.visibility = View.GONE
@@ -115,6 +144,18 @@ class AiControlOverlayManager(
                 }
             }
             attached = false
+            rootContainer = null
+            haloView = null
+            feedbackPill = null
+        }
+    }
+
+    private fun resolveStatusBarHeightPx(): Int {
+        val resId = appContext.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) {
+            appContext.resources.getDimensionPixelSize(resId)
+        } else {
+            dp(28f).roundToInt()
         }
     }
 
@@ -140,6 +181,7 @@ class AiControlOverlayManager(
 
         val pill = TextView(appContext).apply {
             visibility = View.GONE
+            alpha = 0f
             setTextColor(Color.parseColor("#F5F7FA"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             val padH = dp(14f).toInt()
@@ -149,7 +191,7 @@ class AiControlOverlayManager(
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(999f)
                 setColor(Color.parseColor("#CC111827"))
-                setStroke(dp(1f).toInt().coerceAtLeast(1), Color.parseColor("#5538BDF8"))
+                setStroke(dp(1f).toInt().coerceAtLeast(1), Color.parseColor("#557DD3FC"))
             }
             elevation = dp(6f)
         }
@@ -158,7 +200,7 @@ class AiControlOverlayManager(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL
         ).apply {
-            topMargin = dp(46f).toInt()
+            topMargin = resolveStatusBarHeightPx() + dp(12f).roundToInt()
         }
         container.addView(pill, pillLp)
 
@@ -169,10 +211,19 @@ class AiControlOverlayManager(
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+            }
         }
 
         wm.addView(container, params)
@@ -204,39 +255,44 @@ class AiControlOverlayManager(
         )
 
     private class HaloBorderView(context: Context) : View(context) {
-        private val strokeWidthPx = TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            5f,
-            context.resources.displayMetrics
-        )
-        private val innerGlowWidthPx = TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            13f,
-            context.resources.displayMetrics
-        )
-        private val cornerRadiusPx = TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            28f,
-            context.resources.displayMetrics
-        )
+        private val dm = context.resources.displayMetrics
+        private val outerBloomWidthPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 16f, dm)
+        private val midGlowWidthPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 9f, dm)
+        private val innerRimWidthPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 3.5f, dm)
+        private val cornerRadiusPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 34f, dm)
 
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val outerBloomPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = strokeWidthPx
+            strokeWidth = outerBloomWidthPx
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
         }
-        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val midGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = innerGlowWidthPx
-            alpha = 88
+            strokeWidth = midGlowWidthPx
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
         }
+        private val innerRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = innerRimWidthPx
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
         private val shaderMatrix = Matrix()
         private var sweepShader: SweepGradient? = null
         private var angleDeg = 0f
-        private val borderRect = RectF()
-        private val glowRect = RectF()
+        private var haloAlpha = 0f
 
-        private val animator = ValueAnimator.ofFloat(0f, 360f).apply {
-            duration = 3200L
+        private val outerRect = RectF()
+        private val midRect = RectF()
+        private val innerRect = RectF()
+
+        private var fadeAnimator: ValueAnimator? = null
+
+        private val rotateAnimator = ValueAnimator.ofFloat(0f, 360f).apply {
+            duration = 4200L
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
             addUpdateListener { va ->
@@ -245,26 +301,86 @@ class AiControlOverlayManager(
             }
         }
 
+        // Gentle, translucent pastel-luminous palette (max 0xAA alpha)
         private val hueColors = intArrayOf(
-            Color.parseColor("#38BDF8"), // sky cyan
-            Color.parseColor("#818CF8"), // indigo
-            Color.parseColor("#C084FC"), // violet
-            Color.parseColor("#F472B6"), // pink
-            Color.parseColor("#34D399"), // emerald
-            Color.parseColor("#38BDF8")  // loop closure
+            Color.parseColor("#AA7DD3FC"), // soft sky blue
+            Color.parseColor("#AAA5B4FC"), // periwinkle indigo
+            Color.parseColor("#AAC4B5FD"), // soft lavender
+            Color.parseColor("#AA6EE7B7"), // mint aqua
+            Color.parseColor("#AA93C5FD"), // soft blue
+            Color.parseColor("#AA7DD3FC")  // loop closure
         )
 
-        fun startAnimation() {
-            if (!animator.isStarted) {
-                animator.start()
-            } else if (animator.isPaused) {
-                animator.resume()
+        fun fadeInAndStart(durationMs: Long) {
+            if (!rotateAnimator.isStarted) {
+                rotateAnimator.start()
+            } else if (rotateAnimator.isPaused) {
+                rotateAnimator.resume()
+            }
+            fadeAnimator?.cancel()
+            val startAlpha = haloAlpha
+            if (startAlpha >= 0.99f) {
+                haloAlpha = 1f
+                invalidate()
+                return
+            }
+            fadeAnimator = ValueAnimator.ofFloat(startAlpha, 1f).apply {
+                duration = durationMs
+                interpolator = DecelerateInterpolator()
+                addUpdateListener { va ->
+                    haloAlpha = va.animatedValue as Float
+                    invalidate()
+                }
+                start()
             }
         }
 
-        fun stopAnimation() {
-            if (animator.isRunning || animator.isStarted) {
-                animator.cancel()
+        fun fadeOutAndStop(durationMs: Long, onEnd: () -> Unit) {
+            fadeAnimator?.cancel()
+            val startAlpha = haloAlpha
+            if (startAlpha <= 0.01f) {
+                haloAlpha = 0f
+                stopRotation()
+                onEnd()
+                return
+            }
+            fadeAnimator = ValueAnimator.ofFloat(startAlpha, 0f).apply {
+                duration = durationMs
+                interpolator = AccelerateDecelerateInterpolator()
+                addUpdateListener { va ->
+                    haloAlpha = va.animatedValue as Float
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                    }
+
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (!cancelled) {
+                            haloAlpha = 0f
+                            stopRotation()
+                            onEnd()
+                        }
+                    }
+                })
+                start()
+            }
+        }
+
+        fun stopImmediately() {
+            fadeAnimator?.cancel()
+            fadeAnimator = null
+            haloAlpha = 0f
+            stopRotation()
+            invalidate()
+        }
+
+        private fun stopRotation() {
+            if (rotateAnimator.isRunning || rotateAnimator.isStarted) {
+                rotateAnimator.cancel()
             }
         }
 
@@ -274,32 +390,57 @@ class AiControlOverlayManager(
             val cx = w / 2f
             val cy = h / 2f
             sweepShader = SweepGradient(cx, cy, hueColors, null)
-            val halfStroke = strokeWidthPx / 2f
-            borderRect.set(halfStroke, halfStroke, w - halfStroke, h - halfStroke)
-            val halfGlow = innerGlowWidthPx / 2f
-            glowRect.set(halfGlow, halfGlow, w - halfGlow, h - halfGlow)
+
+            val halfOuter = outerBloomWidthPx / 2f
+            outerRect.set(halfOuter, halfOuter, w - halfOuter, h - halfOuter)
+
+            val halfMid = midGlowWidthPx / 2f
+            midRect.set(halfMid, halfMid, w - halfMid, h - halfMid)
+
+            val halfInner = innerRimWidthPx / 2f
+            innerRect.set(halfInner, halfInner, w - halfInner, h - halfInner)
         }
 
         override fun onDraw(canvas: Canvas) {
             val shader = sweepShader ?: return
+            if (haloAlpha <= 0.001f) return
+
             val cx = width / 2f
             val cy = height / 2f
             shaderMatrix.setRotate(angleDeg, cx, cy)
             shader.setLocalMatrix(shaderMatrix)
-            glowPaint.shader = shader
-            ringPaint.shader = shader
-            canvas.drawRoundRect(glowRect, cornerRadiusPx, cornerRadiusPx, glowPaint)
-            canvas.drawRoundRect(borderRect, cornerRadiusPx, cornerRadiusPx, ringPaint)
+
+            outerBloomPaint.shader = shader
+            outerBloomPaint.alpha = (OUTER_BLOOM_MAX_ALPHA * haloAlpha).roundToInt().coerceIn(0, 255)
+            canvas.drawRoundRect(outerRect, cornerRadiusPx, cornerRadiusPx, outerBloomPaint)
+
+            midGlowPaint.shader = shader
+            midGlowPaint.alpha = (MID_GLOW_MAX_ALPHA * haloAlpha).roundToInt().coerceIn(0, 255)
+            canvas.drawRoundRect(midRect, cornerRadiusPx, cornerRadiusPx, midGlowPaint)
+
+            innerRimPaint.shader = shader
+            innerRimPaint.alpha = (INNER_RIM_MAX_ALPHA * haloAlpha).roundToInt().coerceIn(0, 255)
+            canvas.drawRoundRect(innerRect, cornerRadiusPx, cornerRadiusPx, innerRimPaint)
         }
 
         override fun onDetachedFromWindow() {
-            stopAnimation()
+            stopImmediately()
             super.onDetachedFromWindow()
+        }
+
+        companion object {
+            private const val OUTER_BLOOM_MAX_ALPHA = 0.14f * 255f
+            private const val MID_GLOW_MAX_ALPHA = 0.28f * 255f
+            private const val INNER_RIM_MAX_ALPHA = 0.60f * 255f
         }
     }
 
     companion object {
         private const val HALO_IDLE_HIDE_MS = 3_500L
+        private const val HALO_FADE_IN_MS = 350L
+        private const val HALO_FADE_OUT_MS = 650L
         private const val FEEDBACK_HIDE_MS = 2_200L
+        private const val PILL_FADE_IN_MS = 220L
+        private const val PILL_FADE_OUT_MS = 450L
     }
 }

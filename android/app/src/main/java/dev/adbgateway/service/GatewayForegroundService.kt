@@ -60,7 +60,7 @@ class GatewayForegroundService : Service() {
 
         scope.launch(Dispatchers.IO) {
             app.shizukuManager.refreshState()
-            if (cfg.isRemoteConfigured()) {
+            if (cfg.remoteEnabled && cfg.isRemoteConfigured()) {
                 app.wssClient.start(cfg)
             } else {
                 app.wssClient.stop()
@@ -72,6 +72,14 @@ class GatewayForegroundService : Service() {
             }
         }
         registerNetworkCallback()
+
+        scope.launch {
+            app.configStore.config.collect { c ->
+                if (!c.remoteEnabled) {
+                    app.wssClient.stop()
+                }
+            }
+        }
 
         scope.launch {
             combine(
@@ -107,7 +115,10 @@ class GatewayForegroundService : Service() {
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                AdbGatewayApp.instance.wssClient.reconnectNow()
+                val app = AdbGatewayApp.instance
+                if (app.configStore.config.value.remoteEnabled) {
+                    app.wssClient.reconnectNow()
+                }
             }
         }
         networkCallback = cb
