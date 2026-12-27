@@ -196,7 +196,7 @@ object CameraCaptureHelper {
         imageReader.setOnImageAvailableListener({ reader ->
             val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
             try {
-                val plane = image.planes.firstOrNull() ?: return@try
+                val plane = image.planes.firstOrNull() ?: return@setOnImageAvailableListener
                 val buffer = plane.buffer
                 val bytes = ByteArray(buffer.remaining())
                 buffer.get(bytes)
