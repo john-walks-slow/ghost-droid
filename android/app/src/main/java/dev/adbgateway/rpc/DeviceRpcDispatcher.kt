@@ -10,6 +10,7 @@ import dev.adbgateway.adb.DeviceRegistry
 import dev.adbgateway.capabilities.CapabilitiesProvider
 import dev.adbgateway.config.GatewayConfigStore
 import dev.adbgateway.log.AuditLogStore
+import dev.adbgateway.overlay.AiControlOverlayManager
 import dev.adbgateway.shizuku.ShizukuManager
 import dev.adbgateway.shizuku.ShizukuState
 import kotlinx.serialization.json.Json
@@ -38,10 +39,11 @@ class DeviceRpcDispatcher(
     private val shizuku: ShizukuManager,
     private val configStore: GatewayConfigStore,
     private val auditLog: AuditLogStore,
-    private val context: Context
+    private val context: Context,
+    private val capabilitiesProvider: CapabilitiesProvider = CapabilitiesProvider(context.applicationContext ?: context, shizuku),
+    private val overlayManager: AiControlOverlayManager = AiControlOverlayManager(context.applicationContext ?: context, configStore)
 ) {
     private val aci = AciEngine(registry)
-    private val capabilitiesProvider = CapabilitiesProvider(context.applicationContext ?: context, shizuku)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private val mutatingTools = setOf("act", "type", "key", "launch")
@@ -78,6 +80,9 @@ class DeviceRpcDispatcher(
                     params["displayId"]?.jsonPrimitive?.intOrNull
                 )
                 auditLog.add("ACI", "observe d=$displayId")
+                if (displayId == 0) {
+                    overlayManager.notifyAiAction(displayId = 0, summary = "观察屏幕", showFeedback = false)
+                }
                 val res = aci.observe(
                     deviceId = "local",
                     displayId = displayId,
@@ -107,6 +112,7 @@ class DeviceRpcDispatcher(
                 val req = json.decodeFromJsonElement(ActRequest.serializer(), normalized)
                     .copy(displayId = displayId)
                 auditLog.add("ACI", "act ${req.type} d=$displayId")
+                overlayManager.notifyAiAction(displayId = displayId, summary = "执行 ${req.type}")
                 val res = aci.act("local", req, policy)
                 json.encodeToJsonElement(res)
             }
@@ -136,6 +142,7 @@ class DeviceRpcDispatcher(
                     confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
                 )
                 auditLog.add("ACI", "type d=$displayId (${text.length} chars)")
+                overlayManager.notifyAiAction(displayId = displayId, summary = "输入文本 (${text.length}字)")
                 val res = aci.act("local", req, policy)
                 json.encodeToJsonElement(res)
             }
@@ -156,6 +163,7 @@ class DeviceRpcDispatcher(
                     confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
                 )
                 auditLog.add("ACI", "key $keycode d=$displayId")
+                overlayManager.notifyAiAction(displayId = displayId, summary = "按键 $keycode")
                 val res = aci.act("local", req, policy)
                 json.encodeToJsonElement(res)
             }
@@ -188,6 +196,7 @@ class DeviceRpcDispatcher(
                     )
                 }
                 auditLog.add("ACI", "launch ${uri ?: pkg} d=$displayId")
+                overlayManager.notifyAiAction(displayId = displayId, summary = "启动 ${uri ?: pkg}")
                 val res = aci.act("local", req, policy)
                 json.encodeToJsonElement(res)
             }
@@ -261,6 +270,28 @@ class DeviceRpcDispatcher(
                 capabilitiesProvider.readSensorsSnapshot(sensorType)
             }
 
+            "camera_capture" -> {
+                val facing = params["facing"]?.jsonPrimitive?.contentOrNull ?: "back"
+                val maxWidth = params["maxWidth"]?.jsonPrimitive?.intOrNull ?: 1280
+                val quality = params["quality"]?.jsonPrimitive?.intOrNull ?: 75
+                auditLog.add("CAM", "capture facing=$facing maxW=$maxWidth q=$quality")
+                capabilitiesProvider.capturePhoto(facing = facing, maxWidth = maxWidth, quality = quality)
+            }
+
+            "contacts_search" -> {
+                val query = params["query"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val limit = params["limit"]?.jsonPrimitive?.intOrNull ?: 15
+                auditLog.add("CONTACT", "search '${query.take(24)}' limit=$limit")
+                capabilitiesProvider.searchContacts(query = query, limit = limit)
+            }
+
+            "sms_compose" -> {
+                val phone = params["phone"]?.jsonPrimitive?.contentOrNull ?: error("Missing phone")
+                val body = params["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                auditLog.add("SMS", "compose draft to=${phone.take(16)} (${body.length} chars)")
+                capabilitiesProvider.composeSmsDraft(phone = phone, body = body)
+            }
+
             // Legacy v0.3 aliases for existing Hub compatibility
             "screenshot" -> handleScreenshot(params)
             "push_file" -> handlePushFile(params)
@@ -312,8 +343,37 @@ class DeviceRpcDispatcher(
         }
     }
 
+    private fun checkFilePathAllowed(remotePath: String): JsonObject? {
+        val cfg = configStore.config.value
+        if (cfg.allowedFileRoots.isEmpty() || cfg.capabilities.shell) return null
+
+        val trimmed = remotePath.trim()
+        val hasTraversal = trimmed.split('/').any { it == ".." } || trimmed.contains("\\..")
+        val normalizedPath = trimmed.replace(Regex("/+"), "/").trimEnd('/')
+
+        val allowed = !hasTraversal && cfg.allowedFileRoots.any { rawRoot ->
+            val root = rawRoot.trim().replace(Regex("/+"), "/").trimEnd('/')
+            root.isNotEmpty() && (normalizedPath == root || normalizedPath.startsWith("$root/"))
+        }
+
+        if (allowed) return null
+
+        auditLog.add("FILE", "Blocked path '$remotePath' (outside allowed roots)", isError = true)
+        return buildJsonObject {
+            put("ok", false)
+            put("error", "PATH_NOT_ALLOWED")
+            put("message", "Path '$remotePath' is outside allowed file roots while Shell capability is disabled.")
+            putJsonArray("allowed_roots") {
+                for (root in cfg.allowedFileRoots) add(root)
+            }
+        }
+    }
+
     private suspend fun handlePushFile(params: JsonObject): JsonElement {
-        val remotePath = params["remotePath"]?.jsonPrimitive?.contentOrNull ?: error("Missing remotePath")
+        val remotePath = params["remotePath"]?.jsonPrimitive?.contentOrNull
+            ?: params["remote_path"]?.jsonPrimitive?.contentOrNull
+            ?: error("Missing remotePath")
+        checkFilePathAllowed(remotePath)?.let { return it }
         val b64 = params["dataBase64"]?.jsonPrimitive?.contentOrNull ?: error("Missing dataBase64")
         val install = params["install"]?.jsonPrimitive?.booleanOrNull ?: false
         val bytes = Base64.decode(b64, Base64.DEFAULT)
@@ -323,7 +383,10 @@ class DeviceRpcDispatcher(
     }
 
     private suspend fun handlePullFile(params: JsonObject): JsonElement {
-        val remotePath = params["remotePath"]?.jsonPrimitive?.contentOrNull ?: error("Missing remotePath")
+        val remotePath = params["remotePath"]?.jsonPrimitive?.contentOrNull
+            ?: params["remote_path"]?.jsonPrimitive?.contentOrNull
+            ?: error("Missing remotePath")
+        checkFilePathAllowed(remotePath)?.let { return it }
         val bytes = registry.pullFile("local", remotePath)
         auditLog.add("FILE", "pull $remotePath (${bytes.size}B)")
         return buildJsonObject {
@@ -470,6 +533,19 @@ class DeviceRpcDispatcher(
             toolDef("location_get", "Get a one-shot last-known location snapshot.") {},
             toolDef("sensors_read", "List available hardware sensors and metadata on the device.") {
                 putJsonObject("sensorType") { put("type", "string"); put("description", "Optional filter by sensor name, string type, or numeric type") }
+            },
+            toolDef("camera_capture", "Capture a single compressed JPEG photo on demand using Camera2.") {
+                putJsonObject("facing") { put("type", "string"); put("description", "back | front (default: back)") }
+                putJsonObject("maxWidth") { put("type", "integer"); put("description", "Max output width in px (default: 1280)") }
+                putJsonObject("quality") { put("type", "integer"); put("description", "JPEG quality 25-95 (default: 75)") }
+            },
+            toolDef("contacts_search", "Search device contacts (read-only) by name or phone number.") {
+                putJsonObject("query") { put("type", "string"); put("description", "Name or phone substring to search") }
+                putJsonObject("limit") { put("type", "integer"); put("description", "Max contacts to return (default: 15, max: 50)") }
+            },
+            toolDef("sms_compose", "Open an SMS draft in the default messaging app for human confirmation (never sends silently).") {
+                putJsonObject("phone") { put("type", "string"); put("description", "Recipient phone number") }
+                putJsonObject("body") { put("type", "string"); put("description", "Draft SMS message text") }
             }
         )
 

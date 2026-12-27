@@ -56,15 +56,15 @@ enum class CapabilityId(
     ),
     CAMERA(
         displayName = "相机抓拍",
-        subtitle = "按需拍摄单张照片（v0.4.2 开放）",
-        tools = emptyList(),
+        subtitle = "按需调用相机拍摄单张压缩照片",
+        tools = listOf("camera_capture"),
         defaultEnabled = false,
         androidPermission = Manifest.permission.CAMERA
     ),
     CONTACTS_SMS(
         displayName = "通讯录与短信草稿",
-        subtitle = "检索联系人与拉起短信草稿（v0.4.2 开放）",
-        tools = emptyList(),
+        subtitle = "只读检索联系人与拉起短信草稿（需人工确认发送）",
+        tools = listOf("contacts_search", "sms_compose"),
         defaultEnabled = false,
         androidPermission = Manifest.permission.READ_CONTACTS
     );
@@ -112,6 +112,8 @@ data class CapabilityToggles(
         "notifications_read", "clipboard" -> CapabilityId.NOTIFICATIONS_CLIPBOARD
         "file_transfer", "push_file", "pull_file" -> CapabilityId.FILES
         "location_get", "sensors_read" -> CapabilityId.LOCATION_SENSORS
+        "camera_capture" -> CapabilityId.CAMERA
+        "contacts_search", "sms_compose" -> CapabilityId.CONTACTS_SMS
         else -> null
     }
 

@@ -93,6 +93,7 @@ class GatewayForegroundService : Service() {
         unregisterNetworkCallback()
         runCatching { app.wssClient.stop() }
         runCatching { app.lanMcpServer.stop() }
+        runCatching { app.overlayManager.hideAll() }
         _running.value = false
         app.auditLog.add("SYS", "Gateway stopped")
     }

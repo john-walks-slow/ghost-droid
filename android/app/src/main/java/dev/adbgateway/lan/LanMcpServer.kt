@@ -339,6 +339,25 @@ class LanMcpServer(
                         put("mimeType", imgMime)
                     }
                 }
+            } else if (toolName == "camera_capture" && obj != null) {
+                val imgB64 = obj["imageBase64"]?.jsonPrimitive?.contentOrNull
+                val imgMime = obj["mimeType"]?.jsonPrimitive?.contentOrNull ?: "image/jpeg"
+                val metaOnly = buildJsonObject {
+                    obj.forEach { (k, v) ->
+                        if (k != "imageBase64") put(k, v)
+                    }
+                }
+                addJsonObject {
+                    put("type", "text")
+                    put("text", metaOnly.toString())
+                }
+                if (!imgB64.isNullOrBlank()) {
+                    addJsonObject {
+                        put("type", "image")
+                        put("data", imgB64)
+                        put("mimeType", imgMime)
+                    }
+                }
             } else {
                 addJsonObject {
                     put("type", "text")

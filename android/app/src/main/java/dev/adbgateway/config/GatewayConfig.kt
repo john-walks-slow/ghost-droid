@@ -23,7 +23,10 @@ data class GatewayConfig(
     val lanPort: Int = 8765,
     val lanToken: String = "",
     val onboardingCompleted: Boolean = false,
-    val defaultHubHttpUrl: String = "https://adb-gw.elsewhere.dpdns.org"
+    val defaultHubHttpUrl: String = "https://adb-gw.elsewhere.dpdns.org",
+    val overlayHaloEnabled: Boolean = true,
+    val actionFeedbackEnabled: Boolean = true,
+    val allowedFileRoots: List<String> = listOf("/sdcard/Download", "/sdcard/Pictures", "/sdcard/Documents")
 ) {
     fun isRemoteConfigured(): Boolean =
         (hubWsUrl.startsWith("ws://") || hubWsUrl.startsWith("wss://")) &&
