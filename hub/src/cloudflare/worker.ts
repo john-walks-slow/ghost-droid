@@ -5,6 +5,18 @@
  */
 import { handleMcpRpc, SERVER_INFO } from "../core/mcp.js";
 import {
+  PAIRING_TTL_SECONDS,
+  createPairingRecord,
+  formatPairingCode,
+  generatePairingCode,
+  isRateLimited,
+  isValidPairingCode,
+  normalizePairingCode,
+  recordFailedAttempt,
+  type PairingCodeRecord,
+  type PairingRateLimitRecord,
+} from "../core/pairing.js";
+import {
   buildPairingUri,
   type AgentInboundMessage,
   type DeviceBridge,
@@ -121,7 +133,8 @@ export class HubDurableObject implements DeviceBridge {
       return Response.json({
         status: "ok",
         service: SERVER_INFO.name,
-        version: "0.3.2",
+        version: "0.4.0",
+        pairing_code_enabled: true,
         runtime: "cloudflare-workers-hibernatable",
         connectedDevices: this.getRegisteredSockets().length,
         guardrailMode: rt.guardrailMode,
@@ -136,9 +149,97 @@ export class HubDurableObject implements DeviceBridge {
       return new Response(null, { status: 101, webSocket: client });
     }
 
+    if (path === "/pair/redeem" && request.method === "POST") {
+      const now = Date.now();
+      const clientIp =
+        request.headers.get("CF-Connecting-IP") ||
+        request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
+        "unknown";
+      const rlKey = `pair_rl:${clientIp}`;
+      const rlRecord = await this.state.storage.get<PairingRateLimitRecord>(rlKey);
+      if (isRateLimited(rlRecord, now)) {
+        return Response.json(
+          { ok: false, error: "Too many failed pairing attempts. Please try again later." },
+          { status: 429 }
+        );
+      }
+
+      let body: { code?: string; device_name?: string } = {};
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        await this.state.storage.put(rlKey, recordFailedAttempt(rlRecord, now));
+        return Response.json({ ok: false, error: "Invalid JSON" }, { status: 400 });
+      }
+
+      const normalized = normalizePairingCode(typeof body.code === "string" ? body.code : "");
+      if (!isValidPairingCode(normalized)) {
+        await this.state.storage.put(rlKey, recordFailedAttempt(rlRecord, now));
+        return Response.json({ ok: false, error: "Invalid pairing code format" }, { status: 400 });
+      }
+
+      const pairKey = `pair:${normalized}`;
+      const record = await this.state.storage.get<PairingCodeRecord>(pairKey);
+      if (!record) {
+        await this.state.storage.put(rlKey, recordFailedAttempt(rlRecord, now));
+        return Response.json({ ok: false, error: "Invalid or unknown pairing code" }, { status: 404 });
+      }
+      if (record.used) {
+        await this.state.storage.put(rlKey, recordFailedAttempt(rlRecord, now));
+        return Response.json({ ok: false, error: "Pairing code has already been used" }, { status: 400 });
+      }
+      if (now > record.expiresAt) {
+        await this.state.storage.delete(pairKey);
+        await this.state.storage.put(rlKey, recordFailedAttempt(rlRecord, now));
+        return Response.json({ ok: false, error: "Pairing code has expired" }, { status: 400 });
+      }
+
+      await this.state.storage.put(pairKey, { ...record, used: true });
+      const resolvedName =
+        (typeof body.device_name === "string" ? body.device_name.trim() : "") ||
+        record.deviceName ||
+        "phone";
+      const token = this.env.DEVICE_ENROLL_TOKEN || this.env.HUB_AUTH_TOKEN;
+      const wsUrl = `wss://${url.host}/agent/ws`;
+      return Response.json({
+        ok: true,
+        ws_url: wsUrl,
+        device_token: token,
+        device_name: resolvedName,
+        hub_url: url.origin,
+      });
+    }
+
     const auth = request.headers.get("Authorization") ?? "";
     if (!auth.startsWith("Bearer ") || auth.slice(7).trim() !== this.env.HUB_AUTH_TOKEN) {
       return Response.json({ error: "Unauthorized" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+    }
+
+    if (path === "/pair/code" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as { device_name?: string };
+      const now = Date.now();
+      let code = generatePairingCode();
+      for (let i = 0; i < 8; i++) {
+        const existing = await this.state.storage.get<PairingCodeRecord>(`pair:${code}`);
+        if (!existing || existing.used || now > existing.expiresAt) break;
+        code = generatePairingCode();
+      }
+      const record = createPairingRecord(
+        typeof body.device_name === "string" ? body.device_name : undefined,
+        now,
+        code
+      );
+      await this.state.storage.put(`pair:${record.code}`, record);
+      const wsUrl = `wss://${url.host}/agent/ws`;
+      return Response.json({
+        ok: true,
+        code: record.code,
+        formatted_code: formatPairingCode(record.code),
+        expires_in: PAIRING_TTL_SECONDS,
+        hub_url: url.origin,
+        redeem_url: `${url.origin}/pair/redeem`,
+        ws_url: wsUrl,
+      });
     }
 
     if (path === "/pair" && request.method === "POST") {

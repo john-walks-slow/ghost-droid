@@ -6,6 +6,7 @@
   "main": "dist/node/server.js",
   "scripts": {
     "build": "tsc",
+    "build:cf": "tsc -p tsconfig.cf.json",
     "start": "node dist/node/server.js",
     "test": "tsc && node --test test/hub.test.mjs"
   },
