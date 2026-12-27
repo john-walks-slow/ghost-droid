@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.shizuku.ShizukuManager
+import dev.adbgateway.shizuku.VirtualDisplayInfo
 import dev.adbgateway.shizuku.ShizukuState
 import dev.adbgateway.ui.theme.DisplayTabIcon
 import dev.adbgateway.ui.theme.GhostColors
@@ -83,7 +84,7 @@ fun DisplayScreen(snackbarHostState: SnackbarHostState) {
     val shizukuState by app.shizukuManager.state.collectAsState()
     val humanTakeover by app.shizukuManager.humanTakeover.collectAsState()
 
-    var displays by remember { mutableStateOf<List<ShizukuManager.VirtualDisplayInfo>>(emptyList()) }
+    var displays by remember { mutableStateOf<List<VirtualDisplayInfo>>(emptyList()) }
     var selectedDisplayId by remember { mutableStateOf<Int?>(null) }
     var loading by remember { mutableStateOf(false) }
 

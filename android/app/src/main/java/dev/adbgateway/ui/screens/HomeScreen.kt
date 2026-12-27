@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.lan.LanMcpServer
+import dev.adbgateway.lan.LanState
 import dev.adbgateway.service.GatewayForegroundService
 import dev.adbgateway.shizuku.ShizukuState
 import dev.adbgateway.ui.theme.CloudIcon
@@ -93,22 +94,22 @@ fun HomeScreen(
     var pairingError by remember { mutableStateOf<String?>(null) }
 
     val heroAccent = when {
-        wssState == WssState.ONLINE || lanInfo.state == LanMcpServer.LanState.RUNNING -> GhostColors.Tertiary
-        wssState == WssState.ERROR || lanInfo.state == LanMcpServer.LanState.ERROR -> GhostColors.Error
+        wssState == WssState.ONLINE || lanInfo.state == LanState.RUNNING -> GhostColors.Tertiary
+        wssState == WssState.ERROR || lanInfo.state == LanState.ERROR -> GhostColors.Error
         running || wssState == WssState.CONNECTING -> GhostColors.Primary
         else -> GhostColors.Secondary
     }
     val heroTitle = when {
-        running && wssState == WssState.ONLINE && lanInfo.state == LanMcpServer.LanState.RUNNING -> "双通道在线"
+        running && wssState == WssState.ONLINE && lanInfo.state == LanState.RUNNING -> "双通道在线"
         running && wssState == WssState.ONLINE -> "远程 Hub 在线"
-        running && lanInfo.state == LanMcpServer.LanState.RUNNING -> "局域网直连在线"
-        wssState == WssState.CONNECTING || lanInfo.state == LanMcpServer.LanState.STARTING -> "正在建立连接..."
+        running && lanInfo.state == LanState.RUNNING -> "局域网直连在线"
+        wssState == WssState.CONNECTING || lanInfo.state == LanState.STARTING -> "正在建立连接..."
         running -> "服务运行中"
         else -> "服务已待机"
     }
     val heroSubtitle = when {
         wssState == WssState.ERROR -> wssError ?: "Hub 连接异常"
-        lanInfo.state == LanMcpServer.LanState.ERROR -> lanInfo.error ?: "LAN 服务异常"
+        lanInfo.state == LanState.ERROR -> lanInfo.error ?: "LAN 服务异常"
         running -> "设备节点随时准备接收 AI 指令"
         else -> "点击下方按钮启动 GhostDroid 前台服务"
     }
@@ -190,7 +191,7 @@ fun HomeScreen(
                     ) {
                         PulseDot(
                             color = heroAccent,
-                            active = running || wssState == WssState.ONLINE || lanInfo.state == LanMcpServer.LanState.RUNNING,
+                            active = running || wssState == WssState.ONLINE || lanInfo.state == LanState.RUNNING,
                             size = 12.dp
                         )
                     }
@@ -204,7 +205,7 @@ fun HomeScreen(
                         Text(
                             text = heroSubtitle,
                             fontSize = 12.sp,
-                            color = if (wssState == WssState.ERROR || lanInfo.state == LanMcpServer.LanState.ERROR) {
+                            color = if (wssState == WssState.ERROR || lanInfo.state == LanState.ERROR) {
                                 GhostColors.Error
                             } else {
                                 GhostColors.TextSecondary
@@ -297,15 +298,15 @@ fun HomeScreen(
                 )
 
                 val lanColor = when (lanInfo.state) {
-                    LanMcpServer.LanState.RUNNING -> GhostColors.Tertiary
-                    LanMcpServer.LanState.STARTING -> GhostColors.Primary
-                    LanMcpServer.LanState.ERROR -> GhostColors.Error
-                    LanMcpServer.LanState.STOPPED -> GhostColors.TextMuted
+                    LanState.RUNNING -> GhostColors.Tertiary
+                    LanState.STARTING -> GhostColors.Primary
+                    LanState.ERROR -> GhostColors.Error
+                    LanState.STOPPED -> GhostColors.TextMuted
                 }
                 GhostStatusPill(
                     label = "LAN ${lanInfo.state.name}",
                     color = lanColor,
-                    active = lanInfo.state == LanMcpServer.LanState.RUNNING,
+                    active = lanInfo.state == LanState.RUNNING,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -350,7 +351,7 @@ fun HomeScreen(
                 color = GhostColors.SurfaceContainerHigh.copy(alpha = 0.65f),
                 border = BorderStroke(
                     1.dp,
-                    if (lanInfo.state == LanMcpServer.LanState.RUNNING) GhostColors.Tertiary.copy(alpha = 0.35f) else GhostColors.SurfaceStroke
+                    if (lanInfo.state == LanState.RUNNING) GhostColors.Tertiary.copy(alpha = 0.35f) else GhostColors.SurfaceStroke
                 ),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -365,7 +366,7 @@ fun HomeScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             LanIcon(
-                                color = if (lanInfo.state == LanMcpServer.LanState.RUNNING) GhostColors.Tertiary else GhostColors.TextSecondary,
+                                color = if (lanInfo.state == LanState.RUNNING) GhostColors.Tertiary else GhostColors.TextSecondary,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(8.dp))
@@ -376,7 +377,7 @@ fun HomeScreen(
                                 color = GhostColors.TextPrimary
                             )
                         }
-                        if (lanInfo.state != LanMcpServer.LanState.RUNNING && !cfg.lanEnabled) {
+                        if (lanInfo.state != LanState.RUNNING && !cfg.lanEnabled) {
                             TextButton(onClick = {
                                 app.configStore.save(cfg.copy(lanEnabled = true))
                                 scope.launch { snackbarHostState.showSnackbar("已开启局域网直连") }
@@ -386,7 +387,7 @@ fun HomeScreen(
                         }
                     }
 
-                    if (lanInfo.state == LanMcpServer.LanState.RUNNING) {
+                    if (lanInfo.state == LanState.RUNNING) {
                         Text(
                             text = lanInfo.mcpUrl,
                             fontSize = 12.sp,
