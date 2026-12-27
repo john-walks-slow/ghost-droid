@@ -727,7 +727,7 @@ fun SettingsScreen(
                         onReopenOnboarding()
                     },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    headlineContent = { Text("重新打开新手引导") },
+                    headlineContent = { Text("重新查看使用引导") },
                     trailingContent = {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
@@ -745,6 +745,8 @@ fun SettingsScreen(
         PairingCodeDialog(
             defaultHubHttpUrl = cfg.defaultHubHttpUrl,
             defaultDeviceName = cfg.deviceName,
+            defaultWsUrl = cfg.hubWsUrl,
+            defaultDeviceToken = cfg.deviceToken,
             busy = pairingBusy,
             errorText = pairingError,
             onDismiss = { if (!pairingBusy) showPairingDialog = false },
@@ -768,6 +770,18 @@ fun SettingsScreen(
                             pairingError = err.message ?: "配对失败，请检查配对码"
                         }
                     pairingBusy = false
+                }
+            },
+            onSaveManual = { wsUrl, token, newDeviceName ->
+                val updated = cfg.copy(
+                    hubWsUrl = wsUrl.trim(),
+                    deviceToken = token.trim(),
+                    deviceName = newDeviceName.trim().ifBlank { cfg.deviceName }
+                )
+                app.configStore.save(updated)
+                showPairingDialog = false
+                scope.launch {
+                    snackbarHostState.showSnackbar("已保存远程 Hub 配置")
                 }
             }
         )

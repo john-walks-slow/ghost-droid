@@ -42,6 +42,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -50,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -104,6 +107,7 @@ fun HomeScreen(
     var pairingBusy by remember { mutableStateOf(false) }
     var pairingError by remember { mutableStateOf<String?>(null) }
     var showRemoteMenu by remember { mutableStateOf(false) }
+    var showRemoteSheet by remember { mutableStateOf(false) }
 
     val shizukuReady = shizukuState == ShizukuState.CONNECTED
 
@@ -357,6 +361,11 @@ fun HomeScreen(
             SettingsGroupCard {
                 // Row 1: Remote Hub
                 ListItem(
+                    modifier = if (cfg.isRemoteConfigured()) {
+                        Modifier.clickable { showRemoteSheet = true }
+                    } else {
+                        Modifier
+                    },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     leadingContent = {
                         Icon(
@@ -375,7 +384,7 @@ fun HomeScreen(
                             Text("未配对 · 跨网远程控制")
                         } else {
                             Text(
-                                text = "$remoteHost · $remoteStatusLabel",
+                                text = "$remoteHost · $remoteStatusLabel · 点击查看接入信息",
                                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -404,6 +413,13 @@ fun HomeScreen(
                                     expanded = showRemoteMenu,
                                     onDismissRequest = { showRemoteMenu = false }
                                 ) {
+                                    DropdownMenuItem(
+                                        text = { Text("电脑端接入信息") },
+                                        onClick = {
+                                            showRemoteMenu = false
+                                            showRemoteSheet = true
+                                        }
+                                    )
                                     DropdownMenuItem(
                                         text = { Text("重新配对") },
                                         onClick = {
@@ -505,21 +521,41 @@ fun HomeScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
+                                text = "在同 Wi-Fi 的 AI 客户端里粘贴以下配置即可，电脑端无需运行任何程序。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
                                 text = lanInfo.mcpUrl.ifBlank { "http://<device-ip>:${cfg.lanPort}/mcp" },
                                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            FilledTonalButton(
-                                onClick = {
-                                    val snippet = app.lanMcpServer.buildClientConfigSnippet(cfg)
-                                    copyToClipboard(ctx, "GhostDroid MCP Config", snippet)
-                                    scope.launch { snackbarHostState.showSnackbar("已复制 MCP 配置") }
-                                },
-                                modifier = Modifier.fillMaxWidth()
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("复制 MCP 配置")
+                                FilledTonalButton(
+                                    onClick = {
+                                        val snippet = app.lanMcpServer.buildClientConfigSnippet(cfg)
+                                        copyToClipboard(ctx, "GhostDroid MCP JSON", snippet)
+                                        scope.launch { snackbarHostState.showSnackbar("已复制 MCP JSON") }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("复制 MCP JSON", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val cmd = app.lanMcpServer.buildClaudeCodeCommand(cfg)
+                                        copyToClipboard(ctx, "Claude Code 命令", cmd)
+                                        scope.launch { snackbarHostState.showSnackbar("已复制 Claude Code 命令") }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Claude Code 命令", maxLines = 1)
+                                }
                             }
                         }
                     }
@@ -612,10 +648,163 @@ fun HomeScreen(
         }
     }
 
+    if (showRemoteSheet && cfg.isRemoteConfigured()) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val derivedMcpUrl = remember(cfg.hubWsUrl) {
+            deriveHubMcpUrl(cfg.hubWsUrl)
+        }
+        val mcpTemplateJson = remember(derivedMcpUrl) {
+            """
+            {
+              "mcpServers": {
+                "ghostdroid": {
+                  "url": "$derivedMcpUrl",
+                  "headers": {
+                    "Authorization": "Bearer <你的 HUB_AUTH_TOKEN>"
+                  }
+                }
+              }
+            }
+            """.trimIndent()
+        }
+
+        ModalBottomSheet(
+            onDismissRequest = { showRemoteSheet = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = "电脑端接入信息",
+                    style = MaterialTheme.typography.titleLarge
+                )
+
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = GhostShapes.InnerCard,
+                    color = MaterialTheme.colorScheme.surfaceContainer
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "本机状态",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = remoteStatusLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (wssState == WssState.ONLINE) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "设备标识",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = cfg.deviceName,
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        GhostGroupDivider(modifier = Modifier.padding(horizontal = 0.dp))
+                        Text(
+                            text = "MCP HTTP 地址",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = derivedMcpUrl,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+
+                FilledTonalButton(
+                    onClick = {
+                        copyToClipboard(ctx, "GhostDroid Hub MCP Config", mcpTemplateJson)
+                        scope.launch { snackbarHostState.showSnackbar("已复制 MCP 配置模板") }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("复制 MCP 配置模板")
+                }
+
+                Text(
+                    text = "手机只保存设备凭证，不包含 HUB_AUTH_TOKEN；粘贴后请将占位符替换为部署 Hub 时设置的 HUB_AUTH_TOKEN。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            showRemoteSheet = false
+                            pairingError = null
+                            showPairingDialog = true
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("重新配对")
+                    }
+                    TextButton(
+                        onClick = {
+                            showRemoteSheet = false
+                            app.wssClient.stop()
+                            app.configStore.save(
+                                cfg.copy(hubWsUrl = "", deviceToken = "")
+                            )
+                            scope.launch {
+                                snackbarHostState.showSnackbar("已断开并清除远程 Hub 配置")
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = "断开并清除配置",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     if (showPairingDialog) {
         PairingCodeDialog(
             defaultHubHttpUrl = cfg.defaultHubHttpUrl,
             defaultDeviceName = cfg.deviceName,
+            defaultWsUrl = cfg.hubWsUrl,
+            defaultDeviceToken = cfg.deviceToken,
             busy = pairingBusy,
             errorText = pairingError,
             onDismiss = { if (!pairingBusy) showPairingDialog = false },
@@ -642,7 +831,39 @@ fun HomeScreen(
                         }
                     pairingBusy = false
                 }
+            },
+            onSaveManual = { wsUrl, token, newDeviceName ->
+                val updated = cfg.copy(
+                    hubWsUrl = wsUrl.trim(),
+                    deviceToken = token.trim(),
+                    deviceName = newDeviceName.trim().ifBlank { cfg.deviceName }
+                )
+                app.configStore.save(updated)
+                if (running) {
+                    app.wssClient.start(updated)
+                }
+                showPairingDialog = false
+                scope.launch {
+                    snackbarHostState.showSnackbar("已保存远程 Hub 配置")
+                }
             }
         )
+    }
+}
+
+private fun deriveHubMcpUrl(wsUrl: String): String {
+    val trimmed = wsUrl.trim()
+    val httpBase = when {
+        trimmed.startsWith("wss://") -> "https://" + trimmed.removePrefix("wss://")
+        trimmed.startsWith("ws://") -> "http://" + trimmed.removePrefix("ws://")
+        else -> trimmed
+    }
+    return runCatching {
+        val parsed = Uri.parse(httpBase)
+        val scheme = parsed.scheme ?: "https"
+        val authority = parsed.authority.orEmpty()
+        if (authority.isNotBlank()) "$scheme://$authority/mcp" else httpBase
+    }.getOrElse {
+        httpBase.replace(Regex("/agent/ws/?$"), "/mcp")
     }
 }
