@@ -47,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -59,10 +60,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.config.CapabilityId
 import dev.adbgateway.ui.theme.GhostGroupDivider
@@ -79,15 +83,28 @@ fun SettingsScreen(
     snackbarHostState: SnackbarHostState,
     autoExpandLogs: Boolean = false,
     onLogsExpandedConsumed: () -> Unit = {},
+    onOpenAppFunctions: () -> Unit = {},
     onReopenOnboarding: () -> Unit
 ) {
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val app = AdbGatewayApp.instance
     val scope = rememberCoroutineScope()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     val cfg by app.configStore.config.collectAsState()
     val logs by app.auditLog.entries.collectAsState()
+
+    var hasOverlayPermission by remember { mutableStateOf(app.overlayManager.hasOverlayPermission()) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasOverlayPermission = app.overlayManager.hasOverlayPermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var deviceName by remember(cfg.deviceName) { mutableStateOf(cfg.deviceName) }
     var lanPortText by remember(cfg.lanPort) { mutableStateOf(cfg.lanPort.toString()) }
@@ -156,6 +173,11 @@ fun SettingsScreen(
                     val checked = switchEnabled && cfg.capabilities.isEnabled(cap)
 
                     ListItem(
+                        modifier = if (cap == CapabilityId.APP_FUNCTIONS) {
+                            Modifier.clickable(onClick = onOpenAppFunctions)
+                        } else {
+                            Modifier
+                        },
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                         leadingContent = {
                             Icon(
@@ -210,35 +232,137 @@ fun SettingsScreen(
                             }
                         },
                         supportingContent = {
-                            Text(
-                                text = cap.subtitle,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = cap.subtitle,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (cap == CapabilityId.FILES && checked) {
+                                    Text(
+                                        text = "允许目录：${cfg.allowedFileRoots.joinToString(", ")}",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         },
                         trailingContent = {
-                            Switch(
-                                checked = checked,
-                                enabled = switchEnabled,
-                                onCheckedChange = { wantEnabled ->
-                                    if (!switchEnabled) return@Switch
-                                    val perm = cap.androidPermission
-                                    if (wantEnabled && perm != null &&
-                                        ctx.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
-                                    ) {
-                                        pendingCapabilityPermission = cap
-                                        capabilityPermissionLauncher.launch(perm)
-                                    } else {
-                                        app.configStore.setCapability(cap, wantEnabled)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (cap == CapabilityId.APP_FUNCTIONS) {
+                                    TextButton(onClick = onOpenAppFunctions) {
+                                        Text("测试")
                                     }
                                 }
-                            )
+                                Switch(
+                                    checked = checked,
+                                    enabled = switchEnabled,
+                                    onCheckedChange = { wantEnabled ->
+                                        if (!switchEnabled) return@Switch
+                                        val perm = cap.androidPermission
+                                        if (wantEnabled && perm != null &&
+                                            ctx.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
+                                        ) {
+                                            pendingCapabilityPermission = cap
+                                            capabilityPermissionLauncher.launch(perm)
+                                        } else {
+                                            app.configStore.setCapability(cap, wantEnabled)
+                                        }
+                                    }
+                                )
+                            }
                         }
                     )
                     if (index < capabilities.lastIndex) {
                         GhostGroupDivider()
                     }
                 }
+            }
+
+            // Section 1.5: 主屏操控反馈 (Optional)
+            SettingsSectionHeader("主屏操控反馈")
+            SettingsGroupCard {
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("主屏彩条光环") },
+                    supportingContent = { Text("AI 操控主屏时在边缘显示可选的柔和提示") },
+                    trailingContent = {
+                        Switch(
+                            checked = cfg.overlayHaloEnabled,
+                            onCheckedChange = { wantEnabled ->
+                                app.configStore.save(cfg.copy(overlayHaloEnabled = wantEnabled))
+                                hasOverlayPermission = app.overlayManager.hasOverlayPermission()
+                            }
+                        )
+                    }
+                )
+                AnimatedVisibility(visible = cfg.overlayHaloEnabled && !hasOverlayPermission) {
+                    ListItem(
+                        modifier = Modifier.clickable {
+                            ctx.startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${ctx.packageName}")
+                                )
+                            )
+                        },
+                        colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                        headlineContent = {
+                            Text(
+                                text = "前往开启悬浮窗权限",
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        },
+                        supportingContent = {
+                            Text(
+                                text = "仅用于显示可选的主屏光环提示，不开启也不影响操控。",
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                            )
+                        },
+                        trailingContent = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    )
+                }
+                GhostGroupDivider()
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("操作提示（顶部胶囊 / Toast）") },
+                    supportingContent = { Text("执行 AI 操作时简要提示当前动作") },
+                    trailingContent = {
+                        Switch(
+                            checked = cfg.actionFeedbackEnabled,
+                            onCheckedChange = { wantEnabled ->
+                                app.configStore.save(cfg.copy(actionFeedbackEnabled = wantEnabled))
+                            }
+                        )
+                    }
+                )
+                GhostGroupDivider()
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("预览主屏反馈") },
+                    supportingContent = { Text("立即触发一次光环与提示胶囊预览") },
+                    trailingContent = {
+                        TextButton(
+                            onClick = {
+                                app.overlayManager.notifyAiAction(0, "测试主屏提示")
+                                scope.launch { snackbarHostState.showSnackbar("已触发主屏反馈预览") }
+                            }
+                        ) {
+                            Text("预览效果")
+                        }
+                    }
+                )
             }
 
             // Section 2: 设备与启动

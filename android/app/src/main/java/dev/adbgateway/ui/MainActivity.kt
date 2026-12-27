@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.ui.onboarding.OnboardingScreen
+import dev.adbgateway.ui.screens.AppFunctionsScreen
 import dev.adbgateway.ui.screens.DisplayScreen
 import dev.adbgateway.ui.screens.HomeScreen
 import dev.adbgateway.ui.screens.SettingsScreen
@@ -89,8 +91,13 @@ private fun GhostDroidRoot() {
     var selectedTab by remember { mutableIntStateOf(0) }
     var forceOnboarding by remember { mutableStateOf(false) }
     var autoExpandLogs by remember { mutableStateOf(false) }
+    var showAppFunctions by remember { mutableStateOf(false) }
 
     val showOnboarding = forceOnboarding || !cfg.onboardingCompleted
+
+    BackHandler(enabled = !showOnboarding && showAppFunctions) {
+        showAppFunctions = false
+    }
 
     Crossfade(
         targetState = showOnboarding,
@@ -111,29 +118,31 @@ private fun GhostDroidRoot() {
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 bottomBar = {
-                    NavigationBar {
-                        NavigationBarItem(
-                            selected = selectedTab == 0,
-                            onClick = { selectedTab = 0 },
-                            icon = { Icon(Icons.Rounded.Home, contentDescription = "总览") },
-                            label = { Text("总览") }
-                        )
+                    if (!showAppFunctions) {
+                        NavigationBar {
+                            NavigationBarItem(
+                                selected = selectedTab == 0,
+                                onClick = { selectedTab = 0 },
+                                icon = { Icon(Icons.Rounded.Home, contentDescription = "总览") },
+                                label = { Text("总览") }
+                            )
 
-                        NavigationBarItem(
-                            selected = selectedTab == 1,
-                            onClick = { selectedTab = 1 },
-                            icon = {
-                                DisplayTabIcon(color = LocalContentColor.current)
-                            },
-                            label = { Text("虚拟屏") }
-                        )
+                            NavigationBarItem(
+                                selected = selectedTab == 1,
+                                onClick = { selectedTab = 1 },
+                                icon = {
+                                    DisplayTabIcon(color = LocalContentColor.current)
+                                },
+                                label = { Text("虚拟屏") }
+                            )
 
-                        NavigationBarItem(
-                            selected = selectedTab == 2,
-                            onClick = { selectedTab = 2 },
-                            icon = { Icon(Icons.Rounded.Settings, contentDescription = "设置") },
-                            label = { Text("设置") }
-                        )
+                            NavigationBarItem(
+                                selected = selectedTab == 2,
+                                onClick = { selectedTab = 2 },
+                                icon = { Icon(Icons.Rounded.Settings, contentDescription = "设置") },
+                                label = { Text("设置") }
+                            )
+                        }
                     }
                 }
             ) { pad ->
@@ -142,30 +151,39 @@ private fun GhostDroidRoot() {
                         .fillMaxSize()
                         .padding(pad)
                 ) {
-                    Crossfade(
-                        targetState = selectedTab,
-                        animationSpec = tween(180),
-                        label = "tabSwitch"
-                    ) { tab ->
-                        when (tab) {
-                            0 -> HomeScreen(
-                                snackbarHostState = snackbarHostState,
-                                onNavigateToDisplay = { selectedTab = 1 },
-                                onNavigateToCapabilities = { selectedTab = 2 },
-                                onNavigateToSettingsLogs = {
-                                    autoExpandLogs = true
-                                    selectedTab = 2
-                                }
-                            )
+                    if (showAppFunctions) {
+                        AppFunctionsScreen(
+                            snackbarHostState = snackbarHostState,
+                            onBack = { showAppFunctions = false }
+                        )
+                    } else {
+                        Crossfade(
+                            targetState = selectedTab,
+                            animationSpec = tween(180),
+                            label = "tabSwitch"
+                        ) { tab ->
+                            when (tab) {
+                                0 -> HomeScreen(
+                                    snackbarHostState = snackbarHostState,
+                                    onNavigateToDisplay = { selectedTab = 1 },
+                                    onNavigateToCapabilities = { selectedTab = 2 },
+                                    onNavigateToAppFunctions = { showAppFunctions = true },
+                                    onNavigateToSettingsLogs = {
+                                        autoExpandLogs = true
+                                        selectedTab = 2
+                                    }
+                                )
 
-                            1 -> DisplayScreen(snackbarHostState = snackbarHostState)
+                                1 -> DisplayScreen(snackbarHostState = snackbarHostState)
 
-                            else -> SettingsScreen(
-                                snackbarHostState = snackbarHostState,
-                                autoExpandLogs = autoExpandLogs,
-                                onLogsExpandedConsumed = { autoExpandLogs = false },
-                                onReopenOnboarding = { forceOnboarding = true }
-                            )
+                                else -> SettingsScreen(
+                                    snackbarHostState = snackbarHostState,
+                                    autoExpandLogs = autoExpandLogs,
+                                    onLogsExpandedConsumed = { autoExpandLogs = false },
+                                    onOpenAppFunctions = { showAppFunctions = true },
+                                    onReopenOnboarding = { forceOnboarding = true }
+                                )
+                            }
                         }
                     }
                 }

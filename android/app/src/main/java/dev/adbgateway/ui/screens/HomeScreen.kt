@@ -1,13 +1,14 @@
 package dev.adbgateway.ui.screens
 
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,21 +27,25 @@ import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -64,7 +69,6 @@ import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.lan.LanState
 import dev.adbgateway.service.GatewayForegroundService
 import dev.adbgateway.shizuku.ShizukuState
-import dev.adbgateway.ui.theme.DisplayTabIcon
 import dev.adbgateway.ui.theme.GhostGroupDivider
 import dev.adbgateway.ui.theme.GhostShapes
 import dev.adbgateway.ui.theme.PairingCodeDialog
@@ -80,6 +84,7 @@ fun HomeScreen(
     snackbarHostState: SnackbarHostState,
     onNavigateToDisplay: () -> Unit,
     onNavigateToCapabilities: () -> Unit,
+    onNavigateToAppFunctions: () -> Unit,
     onNavigateToSettingsLogs: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -98,25 +103,24 @@ fun HomeScreen(
     var showPairingDialog by remember { mutableStateOf(false) }
     var pairingBusy by remember { mutableStateOf(false) }
     var pairingError by remember { mutableStateOf<String?>(null) }
+    var showRemoteMenu by remember { mutableStateOf(false) }
+
+    val shizukuReady = shizukuState == ShizukuState.CONNECTED
 
     val heroContainerColor by animateColorAsState(
-        targetValue = if (running) {
-            MaterialTheme.colorScheme.primaryContainer
-        } else {
-            MaterialTheme.colorScheme.surfaceContainer
+        targetValue = when {
+            !shizukuReady -> MaterialTheme.colorScheme.secondaryContainer
+            running -> MaterialTheme.colorScheme.primaryContainer
+            else -> MaterialTheme.colorScheme.surfaceContainer
         },
         label = "heroContainerColor"
     )
-    val heroContentColor = if (running) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        MaterialTheme.colorScheme.onSurface
+    val heroContentColor = when {
+        !shizukuReady -> MaterialTheme.colorScheme.onSecondaryContainer
+        running -> MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onSurface
     }
-    val heroSecondaryColor = if (running) {
-        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
+    val heroSecondaryColor = heroContentColor.copy(alpha = 0.78f)
 
     val ctaCorner by animateDpAsState(
         targetValue = if (running) 16.dp else 28.dp,
@@ -124,19 +128,14 @@ fun HomeScreen(
         label = "ctaCornerMorph"
     )
 
-    val heroHeadline = when {
-        running && wssState == WssState.ONLINE && lanInfo.state == LanState.RUNNING -> "运行中 · 双通道"
-        running && wssState == WssState.ONLINE -> "运行中 · 远程 Hub"
-        running && lanInfo.state == LanState.RUNNING -> "运行中 · 局域网"
-        running -> "运行中"
-        else -> "未启动"
+    val remoteHost = remember(cfg.hubWsUrl) {
+        runCatching { Uri.parse(cfg.hubWsUrl).host }.getOrNull()?.takeIf { it.isNotBlank() } ?: cfg.hubWsUrl
     }
-    val heroSubtitle = when {
-        wssState == WssState.ERROR -> wssError ?: "Hub 连接异常"
-        lanInfo.state == LanState.ERROR -> lanInfo.error ?: "局域网服务异常"
-        wssState == WssState.CONNECTING || lanInfo.state == LanState.STARTING -> "正在建立连接..."
-        running -> "设备随时准备接收 AI 指令"
-        else -> "点击下方按钮启动前台服务"
+    val remoteStatusLabel = when (wssState) {
+        WssState.ONLINE -> "在线"
+        WssState.CONNECTING -> "重连中"
+        WssState.ERROR -> "异常"
+        WssState.STOPPED -> "未启动"
     }
 
     Scaffold(
@@ -168,275 +167,371 @@ fun HomeScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Status Hero Card
+            // Block 1: Status Hero Card
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = GhostShapes.HeroCard,
                 color = heroContainerColor
             ) {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (!shizukuReady) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (shizukuState == ShizukuState.BINDING) {
+                                    Icons.Rounded.Refresh
+                                } else {
+                                    Icons.Rounded.Warning
+                                },
+                                contentDescription = null,
+                                tint = heroContentColor
+                            )
+                            Text(
+                                text = "需要 Shizuku 授权",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = heroContentColor
+                            )
+                        }
                         Text(
-                            text = heroHeadline,
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = heroContentColor
-                        )
-                        Text(
-                            text = heroSubtitle,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (wssState == WssState.ERROR || lanInfo.state == LanState.ERROR) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                heroSecondaryColor
+                            text = when (shizukuState) {
+                                ShizukuState.BINDING -> "正在连接 Shizuku 服务，请稍候…"
+                                ShizukuState.PERMISSION_REQUIRED -> "授权后即可启用屏幕操控、虚拟屏与系统桥接。"
+                                else -> "请先启动 Shizuku 并授权 GhostDroid。"
                             },
-                            maxLines = 2,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = heroSecondaryColor,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { app.shizukuManager.requestPermission() },
+                                enabled = shizukuState != ShizukuState.BINDING,
+                                shape = GhostShapes.Pill,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("请求授权")
+                            }
+                            FilledTonalButton(
+                                onClick = { app.shizukuManager.refreshState() },
+                                shape = GhostShapes.Pill
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("刷新")
+                            }
+                        }
                     }
-
-                    // Expressive shape-morphing primary CTA
-                    Button(
-                        onClick = {
-                            if (running) {
-                                GatewayForegroundService.stop(ctx)
-                            } else if (!cfg.isConfigured()) {
-                                scope.launch {
-                                    snackbarHostState.showSnackbar("请先开启局域网直连或完成 6 位配对码绑定")
-                                }
-                            } else {
-                                GatewayForegroundService.start(ctx)
-                            }
-                        },
-                        shape = RoundedCornerShape(ctaCorner),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (running) {
-                                MaterialTheme.colorScheme.surfaceContainerLowest
-                            } else {
-                                MaterialTheme.colorScheme.primary
-                            },
-                            contentColor = if (running) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.onPrimary
-                            }
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(56.dp)
+                } else {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        Icon(
-                            imageVector = if (running) Icons.Rounded.Close else Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = if (running) "停止服务" else "启动服务",
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                    }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = if (running) "运行中" else "已停止",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    color = heroContentColor
+                                )
+                                Text(
+                                    text = when {
+                                        wssState == WssState.ERROR -> wssError ?: "Hub 连接异常"
+                                        lanInfo.state == LanState.ERROR -> lanInfo.error ?: "局域网服务异常"
+                                        running -> "前台服务已就绪，正在等待 AI 指令"
+                                        else -> "开启下方通道或点击按钮启动服务"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (wssState == WssState.ERROR || lanInfo.state == LanState.ERROR) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        heroSecondaryColor
+                                    },
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
 
-                    // Compact status AssistChips row
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        AssistChip(
+                            Surface(
+                                shape = GhostShapes.Pill,
+                                color = if (running) {
+                                    MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.72f)
+                                } else {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "Shizuku",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (running) {
+                                            MaterialTheme.colorScheme.onSurface
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        }
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = if (running) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        },
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        // Expressive shape-morphing primary CTA
+                        Button(
                             onClick = {
-                                if (shizukuState != ShizukuState.CONNECTED) {
-                                    app.shizukuManager.requestPermission()
+                                if (running) {
+                                    GatewayForegroundService.stop(ctx)
+                                } else if (!cfg.isConfigured()) {
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("请先开启局域网直连或完成远程 Hub 配对")
+                                    }
+                                } else {
+                                    GatewayForegroundService.start(ctx)
                                 }
                             },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = when (shizukuState) {
-                                        ShizukuState.CONNECTED -> Icons.Rounded.Check
-                                        ShizukuState.BINDING -> Icons.Rounded.Refresh
-                                        else -> Icons.Rounded.Warning
-                                    },
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            },
-                            label = {
-                                Text(
-                                    when (shizukuState) {
-                                        ShizukuState.CONNECTED -> "Shizuku 就绪"
-                                        ShizukuState.BINDING -> "Shizuku 绑定中"
-                                        ShizukuState.PERMISSION_REQUIRED -> "Shizuku 待授权"
-                                        ShizukuState.NOT_RUNNING -> "Shizuku 未运行"
-                                    }
-                                )
-                            }
-                        )
-
-                        AssistChip(
-                            onClick = {
-                                pairingError = null
-                                showPairingDialog = true
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = if (wssState == WssState.ONLINE) {
-                                        Icons.Rounded.Check
-                                    } else {
-                                        Icons.Rounded.Lock
-                                    },
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            },
-                            label = {
-                                Text(
-                                    when (wssState) {
-                                        WssState.ONLINE -> "Hub 在线"
-                                        WssState.CONNECTING -> "Hub 连接中"
-                                        WssState.ERROR -> "Hub 异常"
-                                        WssState.STOPPED -> "Hub 离线"
-                                    }
-                                )
-                            }
-                        )
-
-                        AssistChip(
-                            onClick = {
-                                if (!cfg.lanEnabled) {
-                                    app.configStore.save(cfg.copy(lanEnabled = true))
-                                    scope.launch { snackbarHostState.showSnackbar("已开启局域网直连") }
+                            shape = RoundedCornerShape(ctaCorner),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (running) {
+                                    MaterialTheme.colorScheme.surfaceContainerLowest
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                                contentColor = if (running) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onPrimary
                                 }
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = if (lanInfo.state == LanState.RUNNING) {
-                                        Icons.Rounded.Check
-                                    } else {
-                                        Icons.Rounded.Build
-                                    },
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            },
-                            label = {
-                                Text(
-                                    when (lanInfo.state) {
-                                        LanState.RUNNING -> "LAN :${cfg.lanPort}"
-                                        LanState.STARTING -> "LAN 启动中"
-                                        LanState.ERROR -> "LAN 异常"
-                                        LanState.STOPPED -> if (cfg.lanEnabled) "LAN 待机" else "LAN 关"
-                                    }
-                                )
-                            }
-                        )
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(56.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (running) Icons.Rounded.Close else Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (running) "停止服务" else "启动服务",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
                     }
                 }
             }
 
-            // Quick Connect section
-            SettingsSectionHeader("快速连接")
+            // Block 2: 连接通道 (通道即开关)
+            SettingsSectionHeader("连接通道")
             SettingsGroupCard {
-                ListItem(
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    leadingContent = {
-                        Icon(
-                            imageVector = Icons.Rounded.Build,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    },
-                    headlineContent = { Text("局域网直连 (/mcp)") },
-                    supportingContent = {
-                        Text(
-                            text = when {
-                                lanInfo.state == LanState.RUNNING -> lanInfo.mcpUrl
-                                cfg.lanEnabled -> "启动服务后监听 :${cfg.lanPort}/mcp"
-                                else -> "未开启，点击右侧开启"
-                            },
-                            style = if (lanInfo.state == LanState.RUNNING) {
-                                MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
-                            } else {
-                                MaterialTheme.typography.bodySmall
-                            },
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    trailingContent = {
-                        if (lanInfo.state == LanState.RUNNING) {
-                            FilledTonalButton(
-                                onClick = {
-                                    val snippet = app.lanMcpServer.buildClientConfigSnippet(cfg)
-                                    copyToClipboard(ctx, "GhostDroid MCP Config", snippet)
-                                    scope.launch { snackbarHostState.showSnackbar("已复制 MCP 配置") }
-                                }
-                            ) {
-                                Text("复制 MCP 配置")
-                            }
-                        } else if (!cfg.lanEnabled) {
-                            TextButton(
-                                onClick = {
-                                    app.configStore.save(cfg.copy(lanEnabled = true))
-                                    scope.launch { snackbarHostState.showSnackbar("已开启局域网直连") }
-                                }
-                            ) {
-                                Text("开启")
-                            }
-                        }
-                    }
-                )
-                GhostGroupDivider()
+                // Row 1: Remote Hub
                 ListItem(
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     leadingContent = {
                         Icon(
                             imageVector = Icons.Rounded.Lock,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary
+                            tint = if (cfg.isRemoteConfigured() && wssState == WssState.ONLINE) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
                         )
                     },
-                    headlineContent = { Text("远程 Hub") },
+                    headlineContent = { Text("远程连接") },
+                    supportingContent = {
+                        if (!cfg.isRemoteConfigured()) {
+                            Text("未配对 · 跨网远程控制")
+                        } else {
+                            Text(
+                                text = "$remoteHost · $remoteStatusLabel",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    },
+                    trailingContent = {
+                        if (!cfg.isRemoteConfigured()) {
+                            FilledTonalButton(
+                                onClick = {
+                                    pairingError = null
+                                    showPairingDialog = true
+                                }
+                            ) {
+                                Text("去配对")
+                            }
+                        } else {
+                            Box {
+                                IconButton(onClick = { showRemoteMenu = true }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.MoreVert,
+                                        contentDescription = "远程连接选项"
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showRemoteMenu,
+                                    onDismissRequest = { showRemoteMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("重新配对") },
+                                        onClick = {
+                                            showRemoteMenu = false
+                                            pairingError = null
+                                            showPairingDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "断开并清除配置",
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        },
+                                        onClick = {
+                                            showRemoteMenu = false
+                                            app.wssClient.stop()
+                                            app.configStore.save(
+                                                cfg.copy(hubWsUrl = "", deviceToken = "")
+                                            )
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("已断开并清除远程 Hub 配置")
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                )
+
+                GhostGroupDivider()
+
+                // Row 2: LAN Direct MCP (real Switch + inline AnimatedVisibility expansion)
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    leadingContent = {
+                        Icon(
+                            imageVector = Icons.Rounded.Build,
+                            contentDescription = null,
+                            tint = if (cfg.lanEnabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    },
+                    headlineContent = { Text("局域网直连") },
                     supportingContent = {
                         Text(
-                            text = if (cfg.isRemoteConfigured()) {
-                                runCatching { Uri.parse(cfg.hubWsUrl).host }.getOrNull() ?: cfg.hubWsUrl
-                            } else {
-                                "未绑定远程 Hub"
+                            text = when {
+                                !cfg.lanEnabled -> "同一 Wi-Fi 下零配置直连"
+                                lanInfo.state == LanState.RUNNING -> "已监听 :${cfg.lanPort}/mcp"
+                                lanInfo.state == LanState.STARTING -> "正在启动局域网 MCP 服务…"
+                                lanInfo.state == LanState.ERROR -> lanInfo.error ?: "启动失败"
+                                else -> "等待前台服务启动"
                             },
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     },
                     trailingContent = {
-                        TextButton(
-                            onClick = {
-                                pairingError = null
-                                showPairingDialog = true
+                        Switch(
+                            checked = cfg.lanEnabled,
+                            onCheckedChange = { wantEnabled ->
+                                val updated = cfg.copy(lanEnabled = wantEnabled)
+                                app.configStore.save(updated)
+                                if (wantEnabled) {
+                                    if (running) {
+                                        app.lanMcpServer.start(updated)
+                                    } else {
+                                        GatewayForegroundService.start(ctx)
+                                    }
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("已开启局域网直连")
+                                    }
+                                } else {
+                                    app.lanMcpServer.stop()
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("已关闭局域网直连")
+                                    }
+                                }
                             }
-                        ) {
-                            Text("配对")
-                        }
+                        )
                     }
                 )
+
+                AnimatedVisibility(visible = cfg.lanEnabled) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                        shape = GhostShapes.InnerCard,
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = lanInfo.mcpUrl.ifBlank { "http://<device-ip>:${cfg.lanPort}/mcp" },
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            FilledTonalButton(
+                                onClick = {
+                                    val snippet = app.lanMcpServer.buildClientConfigSnippet(cfg)
+                                    copyToClipboard(ctx, "GhostDroid MCP Config", snippet)
+                                    scope.launch { snackbarHostState.showSnackbar("已复制 MCP 配置") }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("复制 MCP 配置")
+                            }
+                        }
+                    }
+                }
             }
 
-            // Capabilities & Virtual Display summary rows
-            SettingsSectionHeader("功能入口")
+            // Block 3: 能力概览与最近动态
+            SettingsSectionHeader("能力概览")
             SettingsGroupCard {
                 ListItem(
                     modifier = Modifier.clickable(onClick = onNavigateToCapabilities),
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    leadingContent = {
-                        Icon(
-                            imageVector = Icons.Rounded.Check,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    },
                     headlineContent = { Text("能力开关") },
                     supportingContent = { Text("已开启 ${cfg.capabilities.enabledCount()} 项能力") },
                     trailingContent = {
@@ -448,16 +543,10 @@ fun HomeScreen(
                 )
                 GhostGroupDivider()
                 ListItem(
-                    modifier = Modifier.clickable(onClick = onNavigateToDisplay),
+                    modifier = Modifier.clickable(onClick = onNavigateToAppFunctions),
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    leadingContent = {
-                        DisplayTabIcon(
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    },
-                    headlineContent = { Text("虚拟屏与人类接管") },
-                    supportingContent = { Text("30fps 零拷贝预览与触控接管") },
+                    headlineContent = { Text("AppFunctions 浏览器") },
+                    supportingContent = { Text("查看并实测设备应用函数") },
                     trailingContent = {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
@@ -467,27 +556,20 @@ fun HomeScreen(
                 )
             }
 
-            // Recent Activity (latest 5 clean ListItems)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                SettingsSectionHeader("最近活动 (${logs.size})", modifier = Modifier.padding(0.dp))
-                TextButton(onClick = onNavigateToSettingsLogs) {
-                    Text("查看全部")
+            if (logs.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    SettingsSectionHeader("最近动态", modifier = Modifier.padding(0.dp))
+                    TextButton(onClick = onNavigateToSettingsLogs) {
+                        Text("查看全部")
+                    }
                 }
-            }
-            SettingsGroupCard {
-                if (logs.isEmpty()) {
-                    ListItem(
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        headlineContent = { Text("暂无操作记录") },
-                        supportingContent = { Text("启动服务后指令将实时显示在此。") }
-                    )
-                } else {
+                SettingsGroupCard {
                     val latest = logs.takeLast(5).asReversed()
                     latest.forEachIndexed { idx, entry ->
                         ListItem(
@@ -543,13 +625,15 @@ fun HomeScreen(
                 scope.launch {
                     app.pairingClient.redeemCode(hubHttpUrl, code, deviceName)
                         .onSuccess { res ->
-                            app.configStore.save(
-                                cfg.copy(
-                                    hubWsUrl = res.wsUrl,
-                                    deviceToken = res.deviceToken,
-                                    deviceName = res.deviceName.ifBlank { cfg.deviceName }
-                                )
+                            val updated = cfg.copy(
+                                hubWsUrl = res.wsUrl,
+                                deviceToken = res.deviceToken,
+                                deviceName = res.deviceName.ifBlank { cfg.deviceName }
                             )
+                            app.configStore.save(updated)
+                            if (running) {
+                                app.wssClient.start(updated)
+                            }
                             showPairingDialog = false
                             snackbarHostState.showSnackbar("远程 Hub 绑定成功：${res.deviceName}")
                         }
