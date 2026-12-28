@@ -8,11 +8,14 @@ import dev.adbgateway.aci.AciEngine
 import dev.adbgateway.aci.ActRequest
 import dev.adbgateway.adb.DeviceRegistry
 import dev.adbgateway.capabilities.CapabilitiesProvider
+import dev.adbgateway.capabilities.FileTransferHelper
 import dev.adbgateway.config.GatewayConfigStore
 import dev.adbgateway.log.AuditLogStore
 import dev.adbgateway.overlay.AiControlOverlayManager
 import dev.adbgateway.shizuku.ShizukuManager
 import dev.adbgateway.shizuku.ShizukuState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -24,6 +27,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -321,8 +325,6 @@ class DeviceRpcDispatcher(
 
             // Legacy v0.3 aliases for existing Hub compatibility
             "screenshot" -> handleScreenshot(params)
-            "push_file" -> handlePushFile(params)
-            "pull_file" -> handlePullFile(params)
             "keepalive_tune" -> {
                 val res = registry.tunePhantomProcessKiller()
                 auditLog.add("SYS", "keepalive_tune exit=${res.exitCode}")
@@ -363,63 +365,85 @@ class DeviceRpcDispatcher(
     }
 
     private suspend fun handleFileTransfer(params: JsonObject): JsonElement {
-        return when (params["action"]?.jsonPrimitive?.contentOrNull?.lowercase()) {
-            "push" -> handlePushFile(params)
-            "pull" -> handlePullFile(params)
-            else -> error("Unsupported file_transfer action (expected 'push' or 'pull')")
-        }
-    }
-
-    private fun checkFilePathAllowed(remotePath: String): JsonObject? {
+        val action = params["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+            ?: error("Missing action (expected: download | upload | list | stat | delete)")
+        val path = params["path"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: error("Missing path")
         val cfg = configStore.config.value
-        if (cfg.allowedFileRoots.isEmpty() || cfg.capabilities.shell) return null
+        val allowedRoots = cfg.allowedFileRoots
 
-        val trimmed = remotePath.trim()
-        val hasTraversal = trimmed.split('/').any { it == ".." } || trimmed.contains("\\..")
-        val normalizedPath = trimmed.replace(Regex("/+"), "/").trimEnd('/')
+        val headers: Map<String, String> = runCatching {
+            params["headers"]?.jsonObject?.entries?.mapNotNull { (k, v) ->
+                val valStr = v.jsonPrimitive.contentOrNull
+                if (k.isNotBlank() && valStr != null) k to valStr else null
+            }?.toMap().orEmpty()
+        }.getOrDefault(emptyMap())
 
-        val allowed = !hasTraversal && cfg.allowedFileRoots.any { rawRoot ->
-            val root = rawRoot.trim().replace(Regex("/+"), "/").trimEnd('/')
-            root.isNotEmpty() && (normalizedPath == root || normalizedPath.startsWith("$root/"))
-        }
-
-        if (allowed) return null
-
-        auditLog.add("FILE", "Blocked path '$remotePath' (outside allowed roots)", isError = true)
-        return buildJsonObject {
-            put("ok", false)
-            put("error", "PATH_NOT_ALLOWED")
-            put("message", "Path '$remotePath' is outside allowed file roots while Shell capability is disabled.")
-            putJsonArray("allowed_roots") {
-                for (root in cfg.allowedFileRoots) add(root)
+        return withContext(Dispatchers.IO) {
+            when (action) {
+                "download" -> {
+                    val url = params["url"]?.jsonPrimitive?.contentOrNull?.trim()
+                        ?: error("Missing url for download action")
+                    val res = FileTransferHelper.downloadFromUrl(
+                        url = url,
+                        destPath = path,
+                        headers = headers,
+                        allowedRoots = allowedRoots
+                    )
+                    val ok = res["ok"]?.jsonPrimitive?.booleanOrNull == true
+                    val bytes = res["bytes"]?.jsonPrimitive?.longOrNull ?: 0L
+                    auditLog.add("FILE", "download $path (${bytes}B) ok=$ok", isError = !ok)
+                    res
+                }
+                "upload" -> {
+                    val url = params["url"]?.jsonPrimitive?.contentOrNull?.trim()
+                        ?: error("Missing url for upload action")
+                    val method = params["method"]?.jsonPrimitive?.contentOrNull?.trim() ?: "PUT"
+                    val res = FileTransferHelper.uploadToUrl(
+                        srcPath = path,
+                        url = url,
+                        method = method,
+                        headers = headers,
+                        allowedRoots = allowedRoots
+                    )
+                    val ok = res["ok"]?.jsonPrimitive?.booleanOrNull == true
+                    val bytes = res["bytes"]?.jsonPrimitive?.longOrNull ?: 0L
+                    auditLog.add("FILE", "upload $path (${bytes}B) $method ok=$ok", isError = !ok)
+                    res
+                }
+                "list" -> {
+                    val limit = params["limit"]?.jsonPrimitive?.intOrNull ?: 100
+                    val res = FileTransferHelper.listDir(
+                        path = path,
+                        allowedRoots = allowedRoots,
+                        limit = limit
+                    )
+                    auditLog.add("FILE", "list $path")
+                    res
+                }
+                "stat" -> {
+                    val res = FileTransferHelper.statFile(
+                        path = path,
+                        allowedRoots = allowedRoots
+                    )
+                    auditLog.add("FILE", "stat $path")
+                    res
+                }
+                "delete" -> {
+                    val res = FileTransferHelper.deleteFile(
+                        path = path,
+                        allowedRoots = allowedRoots
+                    )
+                    val ok = res["ok"]?.jsonPrimitive?.booleanOrNull == true
+                    auditLog.add("FILE", "delete $path ok=$ok", isError = !ok)
+                    res
+                }
+                else -> buildJsonObject {
+                    put("ok", false)
+                    put("error", "INVALID_ACTION")
+                    put("message", "Unsupported file_transfer action '$action' (expected: download | upload | list | stat | delete).")
+                }
             }
-        }
-    }
-
-    private suspend fun handlePushFile(params: JsonObject): JsonElement {
-        val remotePath = params["remotePath"]?.jsonPrimitive?.contentOrNull
-            ?: params["remote_path"]?.jsonPrimitive?.contentOrNull
-            ?: error("Missing remotePath")
-        checkFilePathAllowed(remotePath)?.let { return it }
-        val b64 = params["dataBase64"]?.jsonPrimitive?.contentOrNull ?: error("Missing dataBase64")
-        val install = params["install"]?.jsonPrimitive?.booleanOrNull ?: false
-        val bytes = Base64.decode(b64, Base64.DEFAULT)
-        auditLog.add("FILE", "push $remotePath (${bytes.size}B)")
-        val res = registry.pushFile("local", remotePath, bytes, install)
-        return json.encodeToJsonElement(res)
-    }
-
-    private suspend fun handlePullFile(params: JsonObject): JsonElement {
-        val remotePath = params["remotePath"]?.jsonPrimitive?.contentOrNull
-            ?: params["remote_path"]?.jsonPrimitive?.contentOrNull
-            ?: error("Missing remotePath")
-        checkFilePathAllowed(remotePath)?.let { return it }
-        val bytes = registry.pullFile("local", remotePath)
-        auditLog.add("FILE", "pull $remotePath (${bytes.size}B)")
-        return buildJsonObject {
-            put("remotePath", remotePath)
-            put("size", bytes.size)
-            put("dataBase64", Base64.encodeToString(bytes, Base64.NO_WRAP))
         }
     }
 
@@ -535,11 +559,39 @@ class DeviceRpcDispatcher(
                 putJsonObject("height") { put("type", "integer") }
                 putJsonObject("densityDpi") { put("type", "integer") }
             },
-            toolDef("file_transfer", "Push or pull files on the Android device (push, pull).") {
-                putJsonObject("action") { put("type", "string"); put("description", "push | pull") }
-                putJsonObject("remotePath") { put("type", "string") }
-                putJsonObject("dataBase64") { put("type", "string") }
-                putJsonObject("install") { put("type", "boolean") }
+            toolDef(
+                "file_transfer",
+                "Zero-Base64 streaming HTTP file plane & filesystem ops (download, upload, list, stat, delete). Never pass file bytes through MCP JSON; stream directly via HTTP URLs (Hub /blob) or LAN PUT/GET /files.",
+                required = listOf("action", "path")
+            ) {
+                putJsonObject("action") {
+                    put("type", "string")
+                    put("description", "download | upload | list | stat | delete")
+                    putJsonArray("enum") {
+                        add("download"); add("upload"); add("list"); add("stat"); add("delete")
+                    }
+                }
+                putJsonObject("path") {
+                    put("type", "string")
+                    put("description", "Device file or directory path (must be under allowed file roots or /data/local/tmp)")
+                }
+                putJsonObject("url") {
+                    put("type", "string")
+                    put("description", "HTTP/HTTPS URL to download from (action=download) or upload to (action=upload)")
+                }
+                putJsonObject("method") {
+                    put("type", "string")
+                    put("description", "HTTP method for upload: PUT | POST (default: PUT)")
+                    putJsonArray("enum") { add("PUT"); add("POST") }
+                }
+                putJsonObject("headers") {
+                    put("type", "object")
+                    put("description", "Optional HTTP headers map (string key/value pairs) for download/upload")
+                }
+                putJsonObject("limit") {
+                    put("type", "integer")
+                    put("description", "Max entries to return for list action (default: 100, max: 500)")
+                }
             },
             toolDef("device_info", "Get Android device metadata, Shizuku status, human takeover state, and virtual displays.") {},
             toolDef("app_functions_list", "List discoverable Android 16+ AppFunctions across installed apps.") {
@@ -604,6 +656,7 @@ class DeviceRpcDispatcher(
     private fun toolDef(
         name: String,
         description: String,
+        required: List<String> = emptyList(),
         propsBuilder: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit
     ): JsonObject = buildJsonObject {
         put("name", name)
@@ -611,6 +664,11 @@ class DeviceRpcDispatcher(
         putJsonObject("inputSchema") {
             put("type", "object")
             putJsonObject("properties", propsBuilder)
+            if (required.isNotEmpty()) {
+                putJsonArray("required") {
+                    for (r in required) add(r)
+                }
+            }
         }
     }
 }
