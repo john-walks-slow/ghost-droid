@@ -1,5 +1,7 @@
 package dev.adbgateway.service
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -26,6 +28,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class GatewayForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -57,6 +63,7 @@ class GatewayForegroundService : Service() {
         val app = AdbGatewayApp.instance
         val cfg = app.configStore.config.value
         _running.value = true
+        activeServiceRef = WeakReference(this)
 
         scope.launch(Dispatchers.IO) {
             app.shizukuManager.refreshState()
@@ -65,7 +72,7 @@ class GatewayForegroundService : Service() {
             } else {
                 app.wssClient.stop()
             }
-            if (cfg.lanEnabled) {
+            if (cfg.shouldRunLanSocket()) {
                 app.lanMcpServer.start(cfg)
             } else {
                 app.lanMcpServer.stop()
@@ -102,6 +109,7 @@ class GatewayForegroundService : Service() {
         runCatching { app.wssClient.stop() }
         runCatching { app.lanMcpServer.stop() }
         runCatching { app.overlayManager.hideAll() }
+        activeServiceRef = null
         _running.value = false
         app.auditLog.add("SYS", "Gateway stopped")
     }
@@ -167,7 +175,14 @@ class GatewayForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    internal fun promoteForegroundTypes(types: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, buildNotification("GhostDroid active"), types)
+        }
+    }
+
     companion object {
+        @Volatile internal var activeServiceRef: WeakReference<GatewayForegroundService>? = null
         private const val CHANNEL_ID = "adb_gateway_fg"
         private const val NOTIFICATION_ID = 4201
         const val ACTION_STOP = "dev.adbgateway.ACTION_STOP"
@@ -181,6 +196,67 @@ class GatewayForegroundService : Service() {
 
         fun stop(context: Context) {
             context.startService(Intent(context, GatewayForegroundService::class.java).setAction(ACTION_STOP))
+        }
+    }
+}
+
+
+/**
+ * Android 14/15/16-safe dynamic foreground service type lease for temporary camera/mic operations.
+ * Steady state stays connectedDevice; elevates to camera/microphone only when granted & active.
+ */
+object MediaFgsLease {
+    private val nextId = AtomicLong(1L)
+    private val leases = ConcurrentHashMap<Long, Pair<Boolean, Boolean>>()
+    private val cameraCount = AtomicInteger(0)
+    private val micCount = AtomicInteger(0)
+
+    fun acquire(context: Context, camera: Boolean = false, mic: Boolean = false): Long {
+        val id = nextId.getAndIncrement()
+        leases[id] = Pair(camera, mic)
+        if (camera) cameraCount.incrementAndGet()
+        if (mic) micCount.incrementAndGet()
+        refresh(context)
+        return id
+    }
+
+    fun release(context: Context, leaseId: Long) {
+        val entry = leases.remove(leaseId) ?: return
+        if (entry.first) cameraCount.decrementAndGet().coerceAtLeast(0)
+        if (entry.second) micCount.decrementAndGet().coerceAtLeast(0)
+        refresh(context)
+    }
+
+    suspend fun <T> withLease(
+        context: Context,
+        camera: Boolean = false,
+        mic: Boolean = false,
+        block: suspend () -> T
+    ): T {
+        val id = acquire(context, camera = camera, mic = mic)
+        return try {
+            block()
+        } finally {
+            release(context, id)
+        }
+    }
+
+    private fun refresh(context: Context) {
+        val svc = GatewayForegroundService.activeServiceRef?.get() ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        if (cameraCount.get() > 0 &&
+            context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        ) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        }
+        if (micCount.get() > 0 &&
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        runCatching {
+            svc.promoteForegroundTypes(types)
         }
     }
 }

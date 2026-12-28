@@ -19,6 +19,8 @@ data class GatewayConfig(
     @Deprecated("Replaced by capabilities matrix in v0.4.1; kept for legacy JSON deserialization")
     val guardrailPolicy: String = "off", // off | standard | strict
     val capabilities: CapabilityToggles = CapabilityToggles(),
+    val apiServerEnabled: Boolean = false,
+    val apiCapabilities: CapabilityToggles = CapabilityToggles.allEnabled(),
     val lanEnabled: Boolean = false,
     val remoteEnabled: Boolean = false,
     val lanPort: Int = 8765,
@@ -34,7 +36,9 @@ data class GatewayConfig(
             deviceName.isNotBlank() &&
             deviceToken.isNotBlank()
 
-    fun isConfigured(): Boolean = (remoteEnabled && isRemoteConfigured()) || lanEnabled
+    fun shouldRunLanSocket(): Boolean = lanEnabled || apiServerEnabled
+
+    fun isConfigured(): Boolean = (remoteEnabled && isRemoteConfigured()) || lanEnabled || apiServerEnabled
 
     fun toPairingUri(): String =
         Uri.Builder()
@@ -91,6 +95,29 @@ class GatewayConfigStore(context: Context) {
     fun setCapability(id: CapabilityId, enabled: Boolean): GatewayConfig {
         val current = _config.value
         val updated = current.copy(capabilities = current.capabilities.withEnabled(id, enabled))
+        save(updated)
+        return updated
+    }
+
+    fun setApiCapability(id: CapabilityId, enabled: Boolean): GatewayConfig {
+        val current = _config.value
+        val updated = current.copy(apiCapabilities = current.apiCapabilities.withEnabled(id, enabled))
+        save(updated)
+        return updated
+    }
+
+    fun setAllApiCapabilities(enabled: Boolean): GatewayConfig {
+        val current = _config.value
+        val updated = current.copy(
+            apiCapabilities = if (enabled) CapabilityToggles.allEnabled() else CapabilityToggles.allDisabled()
+        )
+        save(updated)
+        return updated
+    }
+
+    fun setApiServerEnabled(enabled: Boolean): GatewayConfig {
+        val current = _config.value
+        val updated = current.copy(apiServerEnabled = enabled)
         save(updated)
         return updated
     }

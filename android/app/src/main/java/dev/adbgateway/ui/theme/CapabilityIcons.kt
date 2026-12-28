@@ -50,7 +50,9 @@ fun CapabilityIcon(
             CapabilityId.FILES -> drawFiles(iconColor, stroke)
             CapabilityId.LOCATION_SENSORS -> drawLocation(iconColor, stroke)
             CapabilityId.CAMERA -> drawCamera(iconColor, stroke)
+                CapabilityId.AUDIO -> drawAudioMic(iconColor, stroke)
             CapabilityId.CONTACTS_SMS -> drawContactsSms(iconColor, stroke)
+                CapabilityId.CALENDAR_ALARM -> drawCalendarAlarm(iconColor, stroke)
         }
     }
 }
@@ -274,6 +276,46 @@ private fun DrawScope.drawContactsSms(color: Color, stroke: Stroke) {
     )
 }
 
+
+
+private fun DrawScope.drawAudioMic(color: Color, stroke: Stroke) {
+    val w = size.width
+    val h = size.height
+    drawRoundRect(
+        color = color,
+        topLeft = Offset(w * 0.36f, h * 0.14f),
+        size = Size(w * 0.28f, h * 0.44f),
+        cornerRadius = CornerRadius(w * 0.14f, w * 0.14f),
+        style = stroke
+    )
+    drawArc(
+        color = color,
+        startAngle = 0f,
+        sweepAngle = 180f,
+        useCenter = false,
+        topLeft = Offset(w * 0.22f, h * 0.30f),
+        size = Size(w * 0.56f, h * 0.40f),
+        style = stroke
+    )
+    drawLine(color = color, start = Offset(w * 0.50f, h * 0.70f), end = Offset(w * 0.50f, h * 0.86f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+    drawLine(color = color, start = Offset(w * 0.34f, h * 0.86f), end = Offset(w * 0.66f, h * 0.86f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+}
+
+private fun DrawScope.drawCalendarAlarm(color: Color, stroke: Stroke) {
+    val w = size.width
+    val h = size.height
+    drawRoundRect(
+        color = color,
+        topLeft = Offset(w * 0.15f, h * 0.22f),
+        size = Size(w * 0.70f, h * 0.64f),
+        cornerRadius = CornerRadius(w * 0.12f, w * 0.12f),
+        style = stroke
+    )
+    drawLine(color = color, start = Offset(w * 0.32f, h * 0.13f), end = Offset(w * 0.32f, h * 0.28f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+    drawLine(color = color, start = Offset(w * 0.68f, h * 0.13f), end = Offset(w * 0.68f, h * 0.28f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+    drawLine(color = color, start = Offset(w * 0.15f, h * 0.42f), end = Offset(w * 0.85f, h * 0.42f), strokeWidth = stroke.width)
+    drawCircle(color = color, radius = w * 0.055f, center = Offset(w * 0.50f, h * 0.64f))
+}
 
 object GhostVectors {
     val Wifi: ImageVector by lazy {
