@@ -16,7 +16,7 @@
     <!-- Requested dynamically only when user enables the Location & Sensors capability toggle -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <!-- Optional hardware & privacy capabilities for v0.5.0 -->
+    <!-- Optional hardware & privacy capabilities -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
@@ -35,7 +35,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
-        <queries>
+    <queries>
         <intent><action android:name="android.intent.action.SET_ALARM" /></intent>
         <intent><action android:name="android.intent.action.SET_TIMER" /></intent>
         <intent><action android:name="android.intent.action.SHOW_ALARMS" /></intent>
@@ -97,8 +97,9 @@
             android:exported="true"
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
-            <service
-            android:name=".service.GhostNotificationListenerService"
+
+        <service
+            android:name=".device.GhostNotificationListenerService"
             android:exported="true"
             android:label="GhostDroid 通知监听"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">

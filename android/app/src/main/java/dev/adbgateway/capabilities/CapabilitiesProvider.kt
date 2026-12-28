@@ -4,15 +4,17 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationManager
-import android.net.Uri
 import android.os.Build
 import android.provider.ContactsContract
+import dev.adbgateway.device.AlarmHelper
+import dev.adbgateway.device.CalendarHelper
+import dev.adbgateway.device.CallsHelper
+import dev.adbgateway.device.NotificationsHelper
 import dev.adbgateway.shizuku.ShellExecResult
 import dev.adbgateway.shizuku.ShizukuManager
 import dev.adbgateway.shizuku.ShizukuState
@@ -23,16 +25,31 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import org.json.JSONObject
 
 /**
- * Zero-dependency capability implementations executed via Shizuku (UID 2000) and Android system services.
+ * Shared capability provider executed by both MCP and REST API surfaces via Shizuku (UID 2000)
+ * and native Android system services.
  */
 class CapabilitiesProvider(
     private val context: Context,
     private val shizuku: ShizukuManager
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+
+    private val smsHelper by lazy { SmsHelper(context) }
+    private val sensorsHelper by lazy { SensorsHelper(context) }
+    private val notificationsHelper by lazy {
+        NotificationsHelper(context) { cmd -> execShell(cmd, timeoutMs = 15_000L)?.stdout }
+    }
+    private val callsHelper by lazy { CallsHelper(context) }
+    private val calendarHelper by lazy { CalendarHelper(context) }
+    private val alarmHelper by lazy { AlarmHelper(context) }
+
+    private fun orgJsonToKotlinx(obj: JSONObject): JsonObject =
+        json.parseToJsonElement(obj.toString()).jsonObject
 
     private fun shellQuote(value: String): String =
         "'" + value.replace("'", "'\"'\"'") + "'"
@@ -245,76 +262,43 @@ class CapabilitiesProvider(
         }
     }
 
-    suspend fun readNotifications(limit: Int = 15): JsonObject {
-        val safeLimit = limit.coerceIn(1, 50)
-        val res = execShell("dumpsys notification --noredact", timeoutMs = 15_000L)
-            ?: return buildJsonObject {
-                put("ok", false)
-                put("count", 0)
-                put("notifications", buildJsonArray {})
-                put("error", "Shizuku shell service is not connected.")
-            }
-        if (res.exitCode != 0 && res.stdout.isBlank()) {
-            return buildJsonObject {
-                put("ok", false)
-                put("count", 0)
-                put("notifications", buildJsonArray {})
-                put("error", res.stderr.ifBlank { "dumpsys notification failed (exit=${res.exitCode})." })
-            }
-        }
+    // ─── Notifications (v0.7.0 unified ACI + legacy alias) ───────────────
 
-        val parsed = parseNotificationRecords(res.stdout, safeLimit)
-        return buildJsonObject {
-            put("ok", true)
-            put("count", parsed.size)
-            put("notifications", buildJsonArray {
-                for (n in parsed) {
-                    add(buildJsonObject {
-                        put("package", n.packageName)
-                        put("title", n.title)
-                        put("text", n.text)
-                        put("postTime", n.postTime)
-                    })
-                }
-            })
-        }
-    }
-
-    private data class ParsedNotification(
-        val packageName: String,
-        val title: String,
-        val text: String,
-        val postTime: String
+    suspend fun notificationsList(
+        packageFilter: String? = null,
+        limit: Int = 30,
+        includeOngoing: Boolean = false
+    ): JsonObject = orgJsonToKotlinx(
+        notificationsHelper.list(packageFilter = packageFilter, limit = limit, includeOngoing = includeOngoing)
     )
 
-    private fun parseNotificationRecords(dump: String, limit: Int): List<ParsedNotification> {
-        val records = mutableListOf<ParsedNotification>()
-        val blocks = dump.split("NotificationRecord(")
-        val pkgRegex = Regex("""pkg=([a-zA-Z0-9._-]+)""")
-        val postTimeRegex = Regex("""(?:when|mUpdateTimeMs|mCreationTimeMs|postTime)=(\d+)""")
-        val titleRegex = Regex("""android\.title=(?:String|CharSequence|SpannableString)?\s*\(?([^\n\r)]*)\)?""")
-        val textRegex = Regex("""android\.text=(?:String|CharSequence|SpannableString)?\s*\(?([^\n\r)]*)\)?""")
+    suspend fun notificationsWait(
+        packageFilter: String? = null,
+        contains: String? = null,
+        timeoutSec: Int = 30
+    ): JsonObject = orgJsonToKotlinx(
+        notificationsHelper.wait(packageFilter = packageFilter, contains = contains, timeoutSec = timeoutSec)
+    )
 
-        for (i in 1 until blocks.size) {
-            if (records.size >= limit) break
-            val block = blocks[i]
-            val pkg = pkgRegex.find(block)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-            if (pkg.isEmpty()) continue
-            val rawTitle = titleRegex.find(block)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-            val rawText = textRegex.find(block)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-            val postTime = postTimeRegex.find(block)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-            if (rawTitle.isEmpty() && rawText.isEmpty()) continue
-            records.add(
-                ParsedNotification(
-                    packageName = pkg,
-                    title = rawTitle.take(MAX_NOTIF_TEXT_CHARS),
-                    text = rawText.take(MAX_NOTIF_TEXT_CHARS),
-                    postTime = postTime
-                )
-            )
-        }
-        return records
-    }
+    fun notificationsReply(key: String, text: String): JsonObject =
+        orgJsonToKotlinx(notificationsHelper.reply(key = key, text = text))
+
+    fun notificationsDismiss(key: String): JsonObject =
+        orgJsonToKotlinx(notificationsHelper.dismiss(key = key))
+
+    fun notificationsPost(
+        title: String,
+        text: String,
+        channelId: String = NotificationsHelper.DEFAULT_CHANNEL_ID,
+        id: Int? = null
+    ): JsonObject = orgJsonToKotlinx(
+        notificationsHelper.post(title = title, text = text, channelId = channelId, id = id)
+    )
+
+    suspend fun readNotifications(limit: Int = 15): JsonObject =
+        notificationsList(packageFilter = null, limit = limit, includeOngoing = false)
+
+    // ─── Clipboard ───────────────────────────────────────────────────────
 
     suspend fun handleClipboard(action: String, text: String? = null): JsonObject {
         val normalized = action.trim().lowercase()
@@ -372,6 +356,8 @@ class CapabilitiesProvider(
         }
     }
 
+    // ─── Location & Live Sensors ─────────────────────────────────────────
+
     suspend fun getLocationSnapshot(): JsonObject {
         val hasCoarse = context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val hasFine = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -397,7 +383,6 @@ class CapabilitiesProvider(
             }
         }
 
-        // Fallback to dumpsys location via UID 2000 shell
         val res = execShell("dumpsys location", timeoutMs = 10_000L)
         if (res != null && res.exitCode == 0) {
             val locMatch = DUMPSYS_LOCATION_REGEX.find(res.stdout)
@@ -432,6 +417,11 @@ class CapabilitiesProvider(
             )
         }
     }
+
+    fun sensorsList(): JsonObject = sensorsHelper.listSensors()
+
+    suspend fun sensorsRead(types: List<String>? = null, timeoutMs: Long = 1500L): JsonObject =
+        sensorsHelper.readSensors(types = types, timeoutMs = timeoutMs)
 
     fun readSensorsSnapshot(sensorType: String? = null): JsonObject {
         val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -473,39 +463,62 @@ class CapabilitiesProvider(
         }
     }
 
+    // ─── Camera (photo + video) & Audio Recorder ─────────────────────────
+
+    suspend fun cameraPhoto(
+        facing: String = "back",
+        maxWidth: Int = 1280,
+        quality: Int = 80,
+        flash: String = "off",
+        savePath: String? = null
+    ): JsonObject = CameraCaptureHelper.capturePhoto(
+        context = context,
+        facing = facing,
+        maxWidth = maxWidth,
+        quality = quality,
+        flash = flash,
+        savePath = savePath
+    )
+
+    suspend fun cameraVideo(
+        facing: String = "back",
+        durationSec: Int = 5,
+        quality: String = "720p",
+        withAudio: Boolean = true,
+        savePath: String? = null
+    ): JsonObject = CameraCaptureHelper.captureVideo(
+        context = context,
+        facing = facing,
+        durationSec = durationSec,
+        quality = quality,
+        withAudio = withAudio,
+        savePath = savePath
+    )
+
     suspend fun capturePhoto(
         facing: String = "back",
         maxWidth: Int = 1280,
         quality: Int = 75
-    ): JsonObject {
-        val result = CameraCaptureHelper.captureJpegBase64(context, facing, maxWidth, quality)
-        return result.fold(
-            onSuccess = { cap ->
-                buildJsonObject {
-                    put("ok", true)
-                    put("imageBase64", cap.base64Jpeg)
-                    put("mimeType", "image/jpeg")
-                    put("width", cap.width)
-                    put("height", cap.height)
-                    put("facing", cap.facing)
-                    put("bytes", cap.bytes)
-                }
-            },
-            onFailure = { err ->
-                val msg = err.message ?: err.javaClass.simpleName
-                val errCode = if (err is SecurityException || msg == "CAMERA_PERMISSION_DENIED") {
-                    "CAMERA_PERMISSION_DENIED"
-                } else {
-                    "CAMERA_CAPTURE_FAILED"
-                }
-                buildJsonObject {
-                    put("ok", false)
-                    put("error", errCode)
-                    put("message", msg)
-                }
-            }
-        )
-    }
+    ): JsonObject = cameraPhoto(facing = facing, maxWidth = maxWidth, quality = quality)
+
+    suspend fun audioRecord(
+        durationSec: Int? = null,
+        savePath: String? = null,
+        sampleRate: Int = 44100,
+        bitRate: Int = 128000
+    ): JsonObject = AudioRecorderHelper.record(
+        context = context,
+        durationSec = durationSec,
+        savePath = savePath,
+        sampleRate = sampleRate,
+        bitRate = bitRate
+    )
+
+    suspend fun audioStop(): JsonObject = AudioRecorderHelper.stop()
+
+    fun audioStatus(): JsonObject = AudioRecorderHelper.status()
+
+    // ─── Contacts, SMS & Calls ───────────────────────────────────────────
 
     fun searchContacts(query: String, limit: Int = 15): JsonObject {
         val hasPerm = context.checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
@@ -590,8 +603,6 @@ class CapabilitiesProvider(
         }
     }
 
-    private val smsHelper by lazy { SmsHelper(context) }
-
     fun smsSend(phone: String, body: String): JsonObject =
         smsHelper.send(phone = phone, body = body)
 
@@ -614,11 +625,88 @@ class CapabilitiesProvider(
         sinceMs = sinceMs
     )
 
+    fun callsList(limit: Int = 20, type: String? = null, query: String? = null): JsonObject =
+        orgJsonToKotlinx(callsHelper.listCalls(limit = limit, type = type, query = query))
+
+    fun callsDial(number: String, placeCall: Boolean = false): JsonObject =
+        orgJsonToKotlinx(callsHelper.dial(number = number, placeCall = placeCall))
+
+    // ─── Calendar & Alarm ────────────────────────────────────────────────
+
+    fun calendarListCalendars(): JsonObject =
+        orgJsonToKotlinx(calendarHelper.listCalendars())
+
+    fun calendarListEvents(
+        startMs: Long? = null,
+        endMs: Long? = null,
+        daysAhead: Int = 7,
+        calendarId: Long? = null,
+        query: String? = null,
+        limit: Int = 50
+    ): JsonObject = orgJsonToKotlinx(
+        calendarHelper.listEvents(
+            startMs = startMs,
+            endMs = endMs,
+            daysAhead = daysAhead,
+            calendarId = calendarId,
+            query = query,
+            limit = limit
+        )
+    )
+
+    fun calendarCreateEvent(
+        title: String,
+        startMs: Long,
+        endMs: Long? = null,
+        description: String? = null,
+        location: String? = null,
+        calendarId: Long? = null,
+        allDay: Boolean = false,
+        timezone: String? = null
+    ): JsonObject = orgJsonToKotlinx(
+        calendarHelper.createEvent(
+            title = title,
+            startMs = startMs,
+            endMs = endMs,
+            description = description,
+            location = location,
+            calendarId = calendarId,
+            allDay = allDay,
+            timezone = timezone
+        )
+    )
+
+    fun calendarDeleteEvent(eventId: Long): JsonObject =
+        orgJsonToKotlinx(calendarHelper.deleteEvent(eventId = eventId))
+
+    fun alarmSetAlarm(
+        hour: Int,
+        minute: Int,
+        message: String? = null,
+        days: List<Int>? = null,
+        skipUi: Boolean = true
+    ): JsonObject = orgJsonToKotlinx(
+        alarmHelper.setAlarm(hour = hour, minute = minute, message = message, days = days, skipUi = skipUi)
+    )
+
+    fun alarmSetTimer(
+        seconds: Int,
+        message: String? = null,
+        skipUi: Boolean = true
+    ): JsonObject = orgJsonToKotlinx(
+        alarmHelper.setTimer(seconds = seconds, message = message, skipUi = skipUi)
+    )
+
+    fun alarmNextAlarm(): JsonObject =
+        orgJsonToKotlinx(alarmHelper.nextAlarm())
+
+    fun alarmShowAlarms(): JsonObject =
+        orgJsonToKotlinx(alarmHelper.showAlarms())
+
     companion object {
         const val BUILTIN_DEMO_PACKAGE = "dev.adbgateway"
         const val BUILTIN_DEMO_FUNCTION_ID = "ping_diagnostics"
         private const val MAX_RAW_OUTPUT_CHARS = 16_000
-        private const val MAX_NOTIF_TEXT_CHARS = 240
         private val DUMPSYS_LOCATION_REGEX = Regex("""Location\[([a-zA-Z0-9_]+)\s+(-?\d+\.\d+),(-?\d+\.\d+)[^\]]*\]""")
         private val DUMPSYS_ACC_REGEX = Regex("""(?:hAcc|acc)=(\d+(?:\.\d+)?)""")
     }

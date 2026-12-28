@@ -14,8 +14,8 @@ android {
         applicationId = "dev.adbgateway"
         minSdk = 29
         targetSdk = 35
-        versionCode = 61
-        versionName = "0.6.1"
+        versionCode = 70
+        versionName = "0.7.0"
     }
 
     buildTypes {

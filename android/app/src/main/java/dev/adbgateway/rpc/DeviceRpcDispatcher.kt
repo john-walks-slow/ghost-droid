@@ -10,6 +10,7 @@ import dev.adbgateway.adb.DeviceRegistry
 import dev.adbgateway.capabilities.CapabilitiesProvider
 import dev.adbgateway.capabilities.FileTransferHelper
 import dev.adbgateway.config.GatewayConfigStore
+import dev.adbgateway.device.NotificationsHelper
 import dev.adbgateway.log.AuditLogStore
 import dev.adbgateway.overlay.AiControlOverlayManager
 import dev.adbgateway.shizuku.ShizukuManager
@@ -27,6 +28,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -35,8 +37,8 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
 /**
- * Shared RPC dispatcher executed by both Reverse WSS (Hub) and on-device LAN Direct (/mcp).
- * Implements capability-gated GhostDroid ACI, system, and bridge tools plus legacy Hub v0.3 aliases.
+ * Shared RPC dispatcher executed by both Reverse WSS (Hub) and on-device LAN Direct (/mcp & /api/v1).
+ * Supports independent capability gating across MCP and REST API surfaces with 100% shared execution core.
  */
 class DeviceRpcDispatcher(
     private val registry: DeviceRegistry,
@@ -53,16 +55,44 @@ class DeviceRpcDispatcher(
     private val mutatingTools = setOf("act", "type", "key", "launch")
 
     @Suppress("DEPRECATION")
-    suspend fun dispatch(method: String, params: JsonObject): JsonElement {
+    suspend fun dispatch(
+        method: String,
+        params: JsonObject,
+        surface: RpcSurface = RpcSurface.MCP
+    ): JsonElement {
         val cfg = configStore.config.value
-        val requiredCap = cfg.capabilities.capabilityForTool(method)
-        if (requiredCap != null && !cfg.capabilities.isEnabled(requiredCap)) {
-            auditLog.add("CAP", "Blocked '$method': capability ${requiredCap.name} disabled", isError = true)
+
+        // Standalone REST API surface kill switch
+        if (surface == RpcSurface.REST_API && !cfg.apiServerEnabled) {
+            auditLog.add("API", "Blocked '$method': REST API server disabled", isError = true)
+            return buildJsonObject {
+                put("ok", false)
+                put("error", "API_DISABLED")
+                put("message", "REST API server is currently disabled in GhostDroid settings.")
+            }
+        }
+
+        // Meta-method used by Hub REST API (`GET /api/v1/devices/:device/tools`)
+        if (method == "tools_list") {
+            return buildJsonObject {
+                put("ok", true)
+                put("surface", surface.wireName)
+                put("tools", listMcpToolDefinitions(surface))
+            }
+        }
+
+        val activeCaps = if (surface == RpcSurface.REST_API) cfg.apiCapabilities else cfg.capabilities
+        val requiredCap = activeCaps.capabilityForTool(method)
+        if (requiredCap != null && !activeCaps.isEnabled(requiredCap)) {
+            val tag = if (surface == RpcSurface.REST_API) "API" else "CAP"
+            val surfaceName = if (surface == RpcSurface.REST_API) "REST API" else "MCP"
+            auditLog.add(tag, "Blocked '$method': ${requiredCap.name} disabled on $surfaceName", isError = true)
             return buildJsonObject {
                 put("ok", false)
                 put("error", "CAPABILITY_DISABLED")
+                put("surface", surface.wireName)
                 put("capability", requiredCap.name)
-                put("message", "Capability '${requiredCap.displayName}' is currently disabled in GhostDroid settings.")
+                put("message", "Capability '${requiredCap.displayName}' is disabled for $surfaceName in GhostDroid settings.")
             }
         }
 
@@ -249,6 +279,9 @@ class DeviceRpcDispatcher(
                 capabilitiesProvider.callAppFunction(pkg, fnId, paramsJson)
             }
 
+            // ─── v0.7.0 Unified Notifications ACI (+ legacy notifications_read) ───
+            "notifications" -> handleNotifications(params)
+
             "notifications_read" -> {
                 val limit = params["limit"]?.jsonPrimitive?.intOrNull ?: 15
                 auditLog.add("NOTIF", "read limit=$limit")
@@ -267,20 +300,43 @@ class DeviceRpcDispatcher(
                 capabilitiesProvider.getLocationSnapshot()
             }
 
+            // ─── v0.7.0 Live Sensors ACI (+ legacy sensors_read) ───
+            "sensors" -> handleSensors(params)
+
             "sensors_read" -> {
                 val sensorType = params["sensorType"]?.jsonPrimitive?.contentOrNull
                     ?: params["type"]?.jsonPrimitive?.contentOrNull
                 auditLog.add("SENSOR", "read ${sensorType ?: "all"}")
-                capabilitiesProvider.readSensorsSnapshot(sensorType)
+                if (sensorType.isNullOrBlank()) {
+                    capabilitiesProvider.sensorsRead(types = null)
+                } else {
+                    capabilitiesProvider.sensorsRead(types = listOf(sensorType))
+                }
             }
+
+            // ─── v0.7.0 Camera Photo & Video ACI (+ legacy camera_capture) ───
+            "camera" -> handleCamera(params)
 
             "camera_capture" -> {
                 val facing = params["facing"]?.jsonPrimitive?.contentOrNull ?: "back"
-                val maxWidth = params["maxWidth"]?.jsonPrimitive?.intOrNull ?: 1280
-                val quality = params["quality"]?.jsonPrimitive?.intOrNull ?: 75
-                auditLog.add("CAM", "capture facing=$facing maxW=$maxWidth q=$quality")
-                capabilitiesProvider.capturePhoto(facing = facing, maxWidth = maxWidth, quality = quality)
+                val maxWidth = params["maxWidth"]?.jsonPrimitive?.intOrNull
+                    ?: params["max_width"]?.jsonPrimitive?.intOrNull ?: 1280
+                val quality = params["quality"]?.jsonPrimitive?.intOrNull ?: 80
+                val flash = params["flash"]?.jsonPrimitive?.contentOrNull ?: "off"
+                val savePath = params["save_path"]?.jsonPrimitive?.contentOrNull
+                    ?: params["savePath"]?.jsonPrimitive?.contentOrNull
+                auditLog.add("CAM", "photo facing=$facing save=${savePath != null}")
+                capabilitiesProvider.cameraPhoto(
+                    facing = facing,
+                    maxWidth = maxWidth,
+                    quality = quality,
+                    flash = flash,
+                    savePath = savePath
+                )
             }
+
+            // ─── v0.7.0 Audio Recorder ACI ───
+            "audio" -> handleAudio(params)
 
             "contacts_search" -> {
                 val query = params["query"]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -289,39 +345,14 @@ class DeviceRpcDispatcher(
                 capabilitiesProvider.searchContacts(query = query, limit = limit)
             }
 
-            "sms" -> {
-                val action = params["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
-                    ?: error("Missing action (expected 'list', 'wait', or 'send')")
-                when (action) {
-                    "send" -> {
-                        val phone = params["phone"]?.jsonPrimitive?.contentOrNull ?: error("Missing phone")
-                        val body = params["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        auditLog.add("SMS", "send to=${phone.take(16)} (${body.length} chars)")
-                        capabilitiesProvider.smsSend(phone = phone, body = body)
-                    }
-                    "list" -> {
-                        val limit = params["limit"]?.jsonPrimitive?.intOrNull ?: 10
-                        val sender = params["sender"]?.jsonPrimitive?.contentOrNull
-                        val query = params["query"]?.jsonPrimitive?.contentOrNull
-                        val box = params["box"]?.jsonPrimitive?.contentOrNull ?: "inbox"
-                        auditLog.add("SMS", "list box=$box limit=$limit")
-                        capabilitiesProvider.smsList(limit = limit, sender = sender, query = query, box = box)
-                    }
-                    "wait" -> {
-                        val timeoutSec = params["timeout_sec"]?.jsonPrimitive?.intOrNull ?: 60
-                        val sender = params["sender"]?.jsonPrimitive?.contentOrNull
-                        val query = params["query"]?.jsonPrimitive?.contentOrNull
-                        val sinceMs = params["since_ms"]?.jsonPrimitive?.longOrNull
-                        auditLog.add("SMS", "wait timeout=${timeoutSec}s sender=${sender ?: "*"}")
-                        capabilitiesProvider.smsWait(timeoutSec = timeoutSec, sender = sender, query = query, sinceMs = sinceMs)
-                    }
-                    else -> buildJsonObject {
-                        put("ok", false)
-                        put("error", "INVALID_ACTION")
-                        put("message", "Unsupported sms action '$action' (expected 'list', 'wait', or 'send').")
-                    }
-                }
-            }
+            "sms" -> handleSms(params)
+
+            // ─── v0.7.0 Calls, Calendar & Alarm ACI ───
+            "calls" -> handleCalls(params)
+
+            "calendar" -> handleCalendar(params)
+
+            "alarm" -> handleAlarm(params)
 
             // Legacy v0.3 aliases for existing Hub compatibility
             "screenshot" -> handleScreenshot(params)
@@ -332,6 +363,292 @@ class DeviceRpcDispatcher(
             }
 
             else -> error("Unknown RPC method: $method")
+        }
+    }
+
+    private suspend fun handleNotifications(params: JsonObject): JsonElement {
+        val action = params["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "list"
+        return when (action) {
+            "list" -> {
+                val pkg = params["package"]?.jsonPrimitive?.contentOrNull
+                    ?: params["package_filter"]?.jsonPrimitive?.contentOrNull
+                val limit = params["limit"]?.jsonPrimitive?.intOrNull ?: 30
+                val includeOngoing = params["include_ongoing"]?.jsonPrimitive?.booleanOrNull ?: false
+                auditLog.add("NOTIF", "list pkg=${pkg ?: "*"} limit=$limit")
+                capabilitiesProvider.notificationsList(pkg, limit, includeOngoing)
+            }
+            "wait" -> {
+                val pkg = params["package"]?.jsonPrimitive?.contentOrNull
+                    ?: params["package_filter"]?.jsonPrimitive?.contentOrNull
+                val contains = params["contains"]?.jsonPrimitive?.contentOrNull
+                    ?: params["query"]?.jsonPrimitive?.contentOrNull
+                val timeoutSec = params["timeout_sec"]?.jsonPrimitive?.intOrNull ?: 30
+                auditLog.add("NOTIF", "wait timeout=${timeoutSec}s pkg=${pkg ?: "*"}")
+                capabilitiesProvider.notificationsWait(pkg, contains, timeoutSec)
+            }
+            "reply" -> {
+                val key = params["key"]?.jsonPrimitive?.contentOrNull ?: error("Missing notification key")
+                val text = params["text"]?.jsonPrimitive?.contentOrNull ?: error("Missing reply text")
+                auditLog.add("NOTIF", "reply key=${key.take(24)}")
+                capabilitiesProvider.notificationsReply(key, text)
+            }
+            "dismiss" -> {
+                val key = params["key"]?.jsonPrimitive?.contentOrNull ?: error("Missing notification key")
+                auditLog.add("NOTIF", "dismiss key=${key.take(24)}")
+                capabilitiesProvider.notificationsDismiss(key)
+            }
+            "post" -> {
+                val title = params["title"]?.jsonPrimitive?.contentOrNull ?: error("Missing title")
+                val text = params["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val channelId = params["channel_id"]?.jsonPrimitive?.contentOrNull
+                    ?: NotificationsHelper.DEFAULT_CHANNEL_ID
+                val id = params["id"]?.jsonPrimitive?.intOrNull
+                auditLog.add("NOTIF", "post '${title.take(32)}'")
+                capabilitiesProvider.notificationsPost(title, text, channelId, id)
+            }
+            else -> buildJsonObject {
+                put("ok", false)
+                put("error", "INVALID_ACTION")
+                put("message", "Unsupported notifications action '$action' (expected: list | wait | reply | dismiss | post).")
+            }
+        }
+    }
+
+    private suspend fun handleSensors(params: JsonObject): JsonElement {
+        val action = params["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "read"
+        return when (action) {
+            "list" -> {
+                auditLog.add("SENSOR", "list")
+                capabilitiesProvider.sensorsList()
+            }
+            "read" -> {
+                val typesList = runCatching {
+                    params["types"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }?.filter { it.isNotEmpty() }
+                }.getOrNull() ?: params["type"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { listOf(it) }
+                val timeoutMs = params["timeout_ms"]?.jsonPrimitive?.longOrNull ?: 1500L
+                auditLog.add("SENSOR", "read types=${typesList?.joinToString(",") ?: "default"}")
+                capabilitiesProvider.sensorsRead(types = typesList, timeoutMs = timeoutMs)
+            }
+            else -> buildJsonObject {
+                put("ok", false)
+                put("error", "INVALID_ACTION")
+                put("message", "Unsupported sensors action '$action' (expected: read | list).")
+            }
+        }
+    }
+
+    private suspend fun handleCamera(params: JsonObject): JsonElement {
+        val action = params["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "photo"
+        val facing = params["facing"]?.jsonPrimitive?.contentOrNull ?: "back"
+        val savePath = params["save_path"]?.jsonPrimitive?.contentOrNull
+            ?: params["savePath"]?.jsonPrimitive?.contentOrNull
+        return when (action) {
+            "photo" -> {
+                val maxWidth = params["max_width"]?.jsonPrimitive?.intOrNull
+                    ?: params["maxWidth"]?.jsonPrimitive?.intOrNull ?: 1280
+                val quality = params["quality"]?.jsonPrimitive?.intOrNull ?: 80
+                val flash = params["flash"]?.jsonPrimitive?.contentOrNull ?: "off"
+                auditLog.add("CAM", "photo facing=$facing save=${savePath != null}")
+                capabilitiesProvider.cameraPhoto(
+                    facing = facing,
+                    maxWidth = maxWidth,
+                    quality = quality,
+                    flash = flash,
+                    savePath = savePath
+                )
+            }
+            "video" -> {
+                val durationSec = params["duration_sec"]?.jsonPrimitive?.intOrNull
+                    ?: params["durationSec"]?.jsonPrimitive?.intOrNull ?: 5
+                val quality = params["quality"]?.jsonPrimitive?.contentOrNull ?: "720p"
+                val withAudio = params["with_audio"]?.jsonPrimitive?.booleanOrNull
+                    ?: params["withAudio"]?.jsonPrimitive?.booleanOrNull ?: true
+                auditLog.add("CAM", "video facing=$facing ${durationSec}s q=$quality audio=$withAudio")
+                capabilitiesProvider.cameraVideo(
+                    facing = facing,
+                    durationSec = durationSec,
+                    quality = quality,
+                    withAudio = withAudio,
+                    savePath = savePath
+                )
+            }
+            else -> buildJsonObject {
+                put("ok", false)
+                put("error", "INVALID_ACTION")
+                put("message", "Unsupported camera action '$action' (expected: photo | video).")
+            }
+        }
+    }
+
+    private suspend fun handleAudio(params: JsonObject): JsonElement {
+        val action = params["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "status"
+        return when (action) {
+            "record" -> {
+                val durationSec = params["duration_sec"]?.jsonPrimitive?.intOrNull
+                    ?: params["durationSec"]?.jsonPrimitive?.intOrNull
+                val savePath = params["save_path"]?.jsonPrimitive?.contentOrNull
+                    ?: params["savePath"]?.jsonPrimitive?.contentOrNull
+                val sampleRate = params["sample_rate"]?.jsonPrimitive?.intOrNull ?: 44100
+                val bitRate = params["bit_rate"]?.jsonPrimitive?.intOrNull ?: 128000
+                auditLog.add("AUDIO", "record duration=${durationSec?.toString() ?: "bg"}s")
+                capabilitiesProvider.audioRecord(
+                    durationSec = durationSec,
+                    savePath = savePath,
+                    sampleRate = sampleRate,
+                    bitRate = bitRate
+                )
+            }
+            "stop" -> {
+                auditLog.add("AUDIO", "stop")
+                capabilitiesProvider.audioStop()
+            }
+            "status" -> {
+                capabilitiesProvider.audioStatus()
+            }
+            else -> buildJsonObject {
+                put("ok", false)
+                put("error", "INVALID_ACTION")
+                put("message", "Unsupported audio action '$action' (expected: record | stop | status).")
+            }
+        }
+    }
+
+    private suspend fun handleSms(params: JsonObject): JsonElement {
+        val action = params["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+            ?: error("Missing action (expected 'list', 'wait', or 'send')")
+        return when (action) {
+            "send" -> {
+                val phone = params["phone"]?.jsonPrimitive?.contentOrNull ?: error("Missing phone")
+                val body = params["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                auditLog.add("SMS", "send to=${phone.take(16)} (${body.length} chars)")
+                capabilitiesProvider.smsSend(phone = phone, body = body)
+            }
+            "list" -> {
+                val limit = params["limit"]?.jsonPrimitive?.intOrNull ?: 10
+                val sender = params["sender"]?.jsonPrimitive?.contentOrNull
+                val query = params["query"]?.jsonPrimitive?.contentOrNull
+                val box = params["box"]?.jsonPrimitive?.contentOrNull ?: "inbox"
+                auditLog.add("SMS", "list box=$box limit=$limit")
+                capabilitiesProvider.smsList(limit = limit, sender = sender, query = query, box = box)
+            }
+            "wait" -> {
+                val timeoutSec = params["timeout_sec"]?.jsonPrimitive?.intOrNull ?: 60
+                val sender = params["sender"]?.jsonPrimitive?.contentOrNull
+                val query = params["query"]?.jsonPrimitive?.contentOrNull
+                val sinceMs = params["since_ms"]?.jsonPrimitive?.longOrNull
+                auditLog.add("SMS", "wait timeout=${timeoutSec}s sender=${sender ?: "*"}")
+                capabilitiesProvider.smsWait(timeoutSec = timeoutSec, sender = sender, query = query, sinceMs = sinceMs)
+            }
+            else -> buildJsonObject {
+                put("ok", false)
+                put("error", "INVALID_ACTION")
+                put("message", "Unsupported sms action '$action' (expected 'list', 'wait', or 'send').")
+            }
+        }
+    }
+
+    private fun handleCalls(params: JsonObject): JsonElement {
+        val action = params["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "list"
+        return when (action) {
+            "list" -> {
+                val limit = params["limit"]?.jsonPrimitive?.intOrNull ?: 20
+                val type = params["type"]?.jsonPrimitive?.contentOrNull
+                val query = params["query"]?.jsonPrimitive?.contentOrNull
+                auditLog.add("CALL", "list limit=$limit type=${type ?: "*"}")
+                capabilitiesProvider.callsList(limit = limit, type = type, query = query)
+            }
+            "dial" -> {
+                val number = params["number"]?.jsonPrimitive?.contentOrNull
+                    ?: params["phone"]?.jsonPrimitive?.contentOrNull
+                    ?: error("Missing number")
+                val placeCall = params["place_call"]?.jsonPrimitive?.booleanOrNull
+                    ?: params["placeCall"]?.jsonPrimitive?.booleanOrNull ?: false
+                auditLog.add("CALL", "dial ${number.take(16)} placeCall=$placeCall")
+                capabilitiesProvider.callsDial(number = number, placeCall = placeCall)
+            }
+            else -> buildJsonObject {
+                put("ok", false)
+                put("error", "INVALID_ACTION")
+                put("message", "Unsupported calls action '$action' (expected: list | dial).")
+            }
+        }
+    }
+
+    private fun handleCalendar(params: JsonObject): JsonElement {
+        val action = params["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "list_events"
+        return when (action) {
+            "list_calendars" -> {
+                auditLog.add("CAL", "list_calendars")
+                capabilitiesProvider.calendarListCalendars()
+            }
+            "list_events" -> {
+                val startMs = params["start_ms"]?.jsonPrimitive?.longOrNull
+                val endMs = params["end_ms"]?.jsonPrimitive?.longOrNull
+                val daysAhead = params["days_ahead"]?.jsonPrimitive?.intOrNull ?: 7
+                val calendarId = params["calendar_id"]?.jsonPrimitive?.longOrNull
+                val query = params["query"]?.jsonPrimitive?.contentOrNull
+                val limit = params["limit"]?.jsonPrimitive?.intOrNull ?: 50
+                auditLog.add("CAL", "list_events days=$daysAhead limit=$limit")
+                capabilitiesProvider.calendarListEvents(startMs, endMs, daysAhead, calendarId, query, limit)
+            }
+            "create_event" -> {
+                val title = params["title"]?.jsonPrimitive?.contentOrNull ?: error("Missing title")
+                val startMs = params["start_ms"]?.jsonPrimitive?.longOrNull ?: error("Missing start_ms")
+                val endMs = params["end_ms"]?.jsonPrimitive?.longOrNull
+                val description = params["description"]?.jsonPrimitive?.contentOrNull
+                val location = params["location"]?.jsonPrimitive?.contentOrNull
+                val calendarId = params["calendar_id"]?.jsonPrimitive?.longOrNull
+                val allDay = params["all_day"]?.jsonPrimitive?.booleanOrNull ?: false
+                val timezone = params["timezone"]?.jsonPrimitive?.contentOrNull
+                auditLog.add("CAL", "create_event '${title.take(32)}'")
+                capabilitiesProvider.calendarCreateEvent(title, startMs, endMs, description, location, calendarId, allDay, timezone)
+            }
+            "delete_event" -> {
+                val eventId = params["event_id"]?.jsonPrimitive?.longOrNull ?: error("Missing event_id")
+                auditLog.add("CAL", "delete_event id=$eventId")
+                capabilitiesProvider.calendarDeleteEvent(eventId)
+            }
+            else -> buildJsonObject {
+                put("ok", false)
+                put("error", "INVALID_ACTION")
+                put("message", "Unsupported calendar action '$action' (expected: list_calendars | list_events | create_event | delete_event).")
+            }
+        }
+    }
+
+    private fun handleAlarm(params: JsonObject): JsonElement {
+        val action = params["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "next_alarm"
+        return when (action) {
+            "set_alarm" -> {
+                val hour = params["hour"]?.jsonPrimitive?.intOrNull ?: error("Missing hour (0-23)")
+                val minute = params["minute"]?.jsonPrimitive?.intOrNull ?: error("Missing minute (0-59)")
+                val message = params["message"]?.jsonPrimitive?.contentOrNull
+                val days = runCatching {
+                    params["days"]?.jsonArray?.mapNotNull { it.jsonPrimitive.intOrNull }
+                }.getOrNull()
+                val skipUi = params["skip_ui"]?.jsonPrimitive?.booleanOrNull ?: true
+                auditLog.add("ALARM", "set_alarm %02d:%02d".format(hour, minute))
+                capabilitiesProvider.alarmSetAlarm(hour, minute, message, days, skipUi)
+            }
+            "set_timer" -> {
+                val seconds = params["seconds"]?.jsonPrimitive?.intOrNull ?: error("Missing seconds")
+                val message = params["message"]?.jsonPrimitive?.contentOrNull
+                val skipUi = params["skip_ui"]?.jsonPrimitive?.booleanOrNull ?: true
+                auditLog.add("ALARM", "set_timer ${seconds}s")
+                capabilitiesProvider.alarmSetTimer(seconds, message, skipUi)
+            }
+            "next_alarm" -> {
+                capabilitiesProvider.alarmNextAlarm()
+            }
+            "show_alarms" -> {
+                auditLog.add("ALARM", "show_alarms")
+                capabilitiesProvider.alarmShowAlarms()
+            }
+            else -> buildJsonObject {
+                put("ok", false)
+                put("error", "INVALID_ACTION")
+                put("message", "Unsupported alarm action '$action' (expected: set_alarm | set_timer | next_alarm | show_alarms).")
+            }
         }
     }
 
@@ -483,13 +800,15 @@ class DeviceRpcDispatcher(
             put("appVersion", BuildConfig.VERSION_NAME)
             put("shizukuConnected", shizuku.state.value == ShizukuState.CONNECTED)
             put("humanTakeover", shizuku.humanTakeover.value)
+            put("apiServerEnabled", cfg.apiServerEnabled)
             put("activeVirtualDisplayId", registry.activeVirtualDisplayId.value)
             put("virtualDisplays", json.encodeToJsonElement(displays))
         }
     }
 
-    fun listMcpToolDefinitions(): JsonArray {
-        val caps = configStore.config.value.capabilities
+    fun listMcpToolDefinitions(surface: RpcSurface = RpcSurface.MCP): JsonArray {
+        val cfg = configStore.config.value
+        val caps = if (surface == RpcSurface.REST_API) cfg.apiCapabilities else cfg.capabilities
         fun isToolExposed(toolName: String): Boolean {
             val cap = caps.capabilityForTool(toolName) ?: return true
             return caps.isEnabled(cap) && cap.isAvailableOnDevice()
@@ -561,85 +880,185 @@ class DeviceRpcDispatcher(
             },
             toolDef(
                 "file_transfer",
-                "Zero-Base64 streaming HTTP file plane & filesystem ops (download, upload, list, stat, delete). Never pass file bytes through MCP JSON; stream directly via HTTP URLs (Hub /blob) or LAN PUT/GET /files.",
+                "Zero-Base64 streaming HTTP file plane & filesystem ops (download, upload, list, stat, delete).",
                 required = listOf("action", "path")
             ) {
                 putJsonObject("action") {
                     put("type", "string")
                     put("description", "download | upload | list | stat | delete")
-                    putJsonArray("enum") {
-                        add("download"); add("upload"); add("list"); add("stat"); add("delete")
-                    }
+                    putJsonArray("enum") { add("download"); add("upload"); add("list"); add("stat"); add("delete") }
                 }
-                putJsonObject("path") {
-                    put("type", "string")
-                    put("description", "Device file or directory path (must be under allowed file roots or /data/local/tmp)")
-                }
-                putJsonObject("url") {
-                    put("type", "string")
-                    put("description", "HTTP/HTTPS URL to download from (action=download) or upload to (action=upload)")
-                }
-                putJsonObject("method") {
-                    put("type", "string")
-                    put("description", "HTTP method for upload: PUT | POST (default: PUT)")
-                    putJsonArray("enum") { add("PUT"); add("POST") }
-                }
-                putJsonObject("headers") {
-                    put("type", "object")
-                    put("description", "Optional HTTP headers map (string key/value pairs) for download/upload")
-                }
-                putJsonObject("limit") {
-                    put("type", "integer")
-                    put("description", "Max entries to return for list action (default: 100, max: 500)")
-                }
+                putJsonObject("path") { put("type", "string"); put("description", "Device file or directory path") }
+                putJsonObject("url") { put("type", "string"); put("description", "HTTP/HTTPS URL for download/upload") }
+                putJsonObject("method") { put("type", "string"); put("description", "PUT | POST (default: PUT)") }
+                putJsonObject("headers") { put("type", "object"); put("description", "Optional HTTP headers map") }
+                putJsonObject("limit") { put("type", "integer"); put("description", "Max entries for list (default: 100)") }
             },
-            toolDef("device_info", "Get Android device metadata, Shizuku status, human takeover state, and virtual displays.") {},
+            toolDef("device_info", "Get Android device metadata, Shizuku status, REST API status, and virtual displays.") {},
             toolDef("app_functions_list", "List discoverable Android 16+ AppFunctions across installed apps.") {
-                putJsonObject("packageFilter") { put("type", "string"); put("description", "Optional package name filter") }
+                putJsonObject("packageFilter") { put("type", "string") }
             },
             toolDef("app_functions_call", "Execute an Android 16+ AppFunction exposed by a third-party app.") {
                 putJsonObject("packageName") { put("type", "string") }
                 putJsonObject("functionId") { put("type", "string") }
-                putJsonObject("paramsJson") { put("type", "string"); put("description", "Optional JSON parameters string") }
+                putJsonObject("paramsJson") { put("type", "string") }
             },
-            toolDef("notifications_read", "Read recent notification summaries via dumpsys notification.") {
-                putJsonObject("limit") { put("type", "integer"); put("description", "Max notifications to return (default: 15, max: 50)") }
+            toolDef(
+                "notifications",
+                "Full notification ACI: list active notifications, wait for incoming notifications (event-driven), quick-reply via RemoteInput, dismiss, or post a local notification.",
+                required = listOf("action")
+            ) {
+                putJsonObject("action") {
+                    put("type", "string")
+                    put("description", "list | wait | reply | dismiss | post")
+                    putJsonArray("enum") { add("list"); add("wait"); add("reply"); add("dismiss"); add("post") }
+                }
+                putJsonObject("package") { put("type", "string"); put("description", "Optional package filter (list/wait)") }
+                putJsonObject("contains") { put("type", "string"); put("description", "Case-insensitive text match (wait)") }
+                putJsonObject("timeout_sec") { put("type", "integer"); put("description", "Wait timeout 1-120s (default: 30)") }
+                putJsonObject("limit") { put("type", "integer"); put("description", "Max notifications (default: 30)") }
+                putJsonObject("include_ongoing") { put("type", "boolean") }
+                putJsonObject("key") { put("type", "string"); put("description", "Notification key (reply/dismiss)") }
+                putJsonObject("title") { put("type", "string"); put("description", "Notification title (post)") }
+                putJsonObject("text") { put("type", "string"); put("description", "Reply message or notification body (reply/post)") }
             },
             toolDef("clipboard", "Read or write the device clipboard (get or set).") {
                 putJsonObject("action") { put("type", "string"); put("description", "get | set") }
-                putJsonObject("text") { put("type", "string"); put("description", "Text to write when action is set") }
+                putJsonObject("text") { put("type", "string") }
             },
             toolDef("location_get", "Get a one-shot last-known location snapshot.") {},
-            toolDef("sensors_read", "List available hardware sensors and metadata on the device.") {
-                putJsonObject("sensorType") { put("type", "string"); put("description", "Optional filter by sensor name, string type, or numeric type") }
+            toolDef(
+                "sensors",
+                "Read live hardware sensor values (light, accelerometer, gyroscope, pressure, proximity, magnetic, step_counter, ambient_temperature, relative_humidity, battery) or list available sensors.",
+                required = listOf("action")
+            ) {
+                putJsonObject("action") {
+                    put("type", "string")
+                    put("description", "read | list")
+                    putJsonArray("enum") { add("read"); add("list") }
+                }
+                putJsonObject("types") {
+                    put("type", "array")
+                    put("description", "Optional list of sensor types to read (defaults to common available sensors + battery)")
+                    putJsonObject("items") { put("type", "string") }
+                }
+                putJsonObject("timeout_ms") { put("type", "integer"); put("description", "Sampling timeout 200-5000ms (default: 1500)") }
             },
-            toolDef("camera_capture", "Capture a single compressed JPEG photo on demand using Camera2.") {
+            toolDef(
+                "camera",
+                "Capture a photo (inline JPEG preview or zero-Base64 save_path to disk) or record an MP4 video to disk.",
+                required = listOf("action")
+            ) {
+                putJsonObject("action") {
+                    put("type", "string")
+                    put("description", "photo | video")
+                    putJsonArray("enum") { add("photo"); add("video") }
+                }
                 putJsonObject("facing") { put("type", "string"); put("description", "back | front (default: back)") }
-                putJsonObject("maxWidth") { put("type", "integer"); put("description", "Max output width in px (default: 1280)") }
-                putJsonObject("quality") { put("type", "integer"); put("description", "JPEG quality 25-95 (default: 75)") }
+                putJsonObject("save_path") { put("type", "string"); put("description", "Optional file path on device (zero-Base64; default auto-generated for video)") }
+                putJsonObject("max_width") { put("type", "integer"); put("description", "Max preview width px for photo (default: 1280)") }
+                putJsonObject("quality") { put("type", "string"); put("description", "Photo JPEG quality (25-95) or video preset (480p|720p|1080p)") }
+                putJsonObject("flash") { put("type", "string"); put("description", "off | auto | on | torch (photo)") }
+                putJsonObject("duration_sec") { put("type", "integer"); put("description", "Video duration 1-60s (default: 5)") }
+                putJsonObject("with_audio") { put("type", "boolean"); put("description", "Include microphone audio in video (default: true)") }
+            },
+            toolDef(
+                "audio",
+                "Record M4A AAC audio to disk (fixed-duration 1-300s or background start/stop with 300s safety cap).",
+                required = listOf("action")
+            ) {
+                putJsonObject("action") {
+                    put("type", "string")
+                    put("description", "record | stop | status")
+                    putJsonArray("enum") { add("record"); add("stop"); add("status") }
+                }
+                putJsonObject("duration_sec") { put("type", "integer"); put("description", "Fixed duration 1-300s; omit to start background recording until stop") }
+                putJsonObject("save_path") { put("type", "string"); put("description", "Optional output .m4a file path on device") }
+                putJsonObject("sample_rate") { put("type", "integer"); put("description", "Default 44100") }
+                putJsonObject("bit_rate") { put("type", "integer"); put("description", "Default 128000") }
             },
             toolDef("contacts_search", "Search device contacts (read-only) by name or phone number.") {
-                putJsonObject("query") { put("type", "string"); put("description", "Name or phone substring to search") }
-                putJsonObject("limit") { put("type", "integer"); put("description", "Max contacts to return (default: 15, max: 50)") }
+                putJsonObject("query") { put("type", "string") }
+                putJsonObject("limit") { put("type", "integer") }
             },
-            buildJsonObject {
-                put("name", "sms")
-                put("description", "Full-loop SMS tool: list inbox/sent messages, block until a matching incoming SMS/OTP arrives (with automatic code extraction), or send an SMS.")
-                putJsonObject("inputSchema") {
-                    put("type", "object")
-                    putJsonArray("required") { add("action") }
-                    putJsonObject("properties") {
-                        putJsonObject("action") { put("type", "string"); put("description", "list | wait | send") }
-                        putJsonObject("phone") { put("type", "string"); put("description", "Recipient phone number (for send)") }
-                        putJsonObject("body") { put("type", "string"); put("description", "SMS message text (for send)") }
-                        putJsonObject("limit") { put("type", "integer"); put("description", "Max messages to return (default: 10, max: 50, for list)") }
-                        putJsonObject("box") { put("type", "string"); put("description", "inbox | sent | all (default: inbox, for list)") }
-                        putJsonObject("sender") { put("type", "string"); put("description", "Optional sender substring filter (for list/wait)") }
-                        putJsonObject("query") { put("type", "string"); put("description", "Optional body substring filter (for list/wait)") }
-                        putJsonObject("timeout_sec") { put("type", "integer"); put("description", "Wait timeout in seconds (default: 60, range: 5-120, for wait)") }
-                        putJsonObject("since_ms") { put("type", "integer"); put("description", "Optional epoch ms lower bound for incoming SMS (for wait)") }
-                    }
+            toolDef(
+                "sms",
+                "Full-loop SMS tool: list inbox/sent messages, block until a matching incoming SMS/OTP arrives (with automatic code extraction), or send an SMS.",
+                required = listOf("action")
+            ) {
+                putJsonObject("action") {
+                    put("type", "string")
+                    put("description", "list | wait | send")
+                    putJsonArray("enum") { add("list"); add("wait"); add("send") }
                 }
+                putJsonObject("phone") { put("type", "string") }
+                putJsonObject("body") { put("type", "string") }
+                putJsonObject("limit") { put("type", "integer") }
+                putJsonObject("box") { put("type", "string"); put("description", "inbox | sent | all") }
+                putJsonObject("sender") { put("type", "string") }
+                putJsonObject("query") { put("type", "string") }
+                putJsonObject("timeout_sec") { put("type", "integer") }
+                putJsonObject("since_ms") { put("type", "integer") }
+            },
+            toolDef(
+                "calls",
+                "Read recent call logs or open dialer / place a phone call.",
+                required = listOf("action")
+            ) {
+                putJsonObject("action") {
+                    put("type", "string")
+                    put("description", "list | dial")
+                    putJsonArray("enum") { add("list"); add("dial") }
+                }
+                putJsonObject("limit") { put("type", "integer") }
+                putJsonObject("type") { put("type", "string"); put("description", "incoming | outgoing | missed | rejected | voicemail | blocked") }
+                putJsonObject("query") { put("type", "string") }
+                putJsonObject("number") { put("type", "string"); put("description", "Phone number (for dial)") }
+                putJsonObject("place_call") { put("type", "boolean"); put("description", "false opens dialer; true places call directly (requires CALL_PHONE)") }
+            },
+            toolDef(
+                "calendar",
+                "Read local calendars, list recurring-expanded events, create events, or delete events.",
+                required = listOf("action")
+            ) {
+                putJsonObject("action") {
+                    put("type", "string")
+                    put("description", "list_calendars | list_events | create_event | delete_event")
+                    putJsonArray("enum") { add("list_calendars"); add("list_events"); add("create_event"); add("delete_event") }
+                }
+                putJsonObject("start_ms") { put("type", "integer") }
+                putJsonObject("end_ms") { put("type", "integer") }
+                putJsonObject("days_ahead") { put("type", "integer"); put("description", "Default 7") }
+                putJsonObject("calendar_id") { put("type", "integer") }
+                putJsonObject("query") { put("type", "string") }
+                putJsonObject("limit") { put("type", "integer") }
+                putJsonObject("title") { put("type", "string") }
+                putJsonObject("description") { put("type", "string") }
+                putJsonObject("location") { put("type", "string") }
+                putJsonObject("all_day") { put("type", "boolean") }
+                putJsonObject("timezone") { put("type", "string") }
+                putJsonObject("event_id") { put("type", "integer") }
+            },
+            toolDef(
+                "alarm",
+                "Set alarms or countdown timers via AlarmClock intents, inspect next scheduled alarm, or open alarms UI.",
+                required = listOf("action")
+            ) {
+                putJsonObject("action") {
+                    put("type", "string")
+                    put("description", "set_alarm | set_timer | next_alarm | show_alarms")
+                    putJsonArray("enum") { add("set_alarm"); add("set_timer"); add("next_alarm"); add("show_alarms") }
+                }
+                putJsonObject("hour") { put("type", "integer"); put("description", "0-23 (set_alarm)") }
+                putJsonObject("minute") { put("type", "integer"); put("description", "0-59 (set_alarm)") }
+                putJsonObject("seconds") { put("type", "integer"); put("description", "1-86400 (set_timer)") }
+                putJsonObject("message") { put("type", "string") }
+                putJsonObject("days") {
+                    put("type", "array")
+                    put("description", "Optional Calendar.SUNDAY(1)..SATURDAY(7) repeat days")
+                    putJsonObject("items") { put("type", "integer") }
+                }
+                putJsonObject("skip_ui") { put("type", "boolean"); put("description", "Default true") }
             }
         )
 
