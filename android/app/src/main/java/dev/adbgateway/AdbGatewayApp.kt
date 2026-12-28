@@ -4,6 +4,7 @@ import android.app.Application
 import dev.adbgateway.adb.DeviceRegistry
 import dev.adbgateway.capabilities.CapabilitiesProvider
 import dev.adbgateway.config.GatewayConfigStore
+import dev.adbgateway.http.GhostHttpEngine
 import dev.adbgateway.lan.LanMcpServer
 import dev.adbgateway.log.AuditLogStore
 import dev.adbgateway.overlay.AiControlOverlayManager
@@ -36,8 +37,20 @@ class AdbGatewayApp : Application() {
             overlayManager = overlayManager
         )
     }
-    val wssClient: WssAgentClient by lazy { WssAgentClient(rpcDispatcher, shizukuManager, configStore, auditLog) }
-    val lanMcpServer: LanMcpServer by lazy { LanMcpServer(this, rpcDispatcher, auditLog) }
+    val httpEngine: GhostHttpEngine by lazy {
+        GhostHttpEngine(
+            configProvider = { configStore.config.value },
+            dispatcher = rpcDispatcher,
+            appVersion = BuildConfig.VERSION_NAME,
+            auditLog = auditLog
+        )
+    }
+    val wssClient: WssAgentClient by lazy {
+        WssAgentClient(rpcDispatcher, httpEngine, shizukuManager, configStore, auditLog)
+    }
+    val lanMcpServer: LanMcpServer by lazy {
+        LanMcpServer(this, configStore, httpEngine, auditLog)
+    }
     val pairingClient: PairingClient by lazy { PairingClient(wssClient.okHttpClient) }
 
     override fun onCreate() {

@@ -1,5 +1,5 @@
 /**
- * Shared runtime-agnostic protocol definitions for Android ADB Gateway v0.3.
+ * Shared runtime-agnostic protocol definitions for GhostDroid Hub v0.9.0.
  * Used identically by Node/VPS Hub and Cloudflare Workers Durable Object Hub.
  */
 
@@ -9,6 +9,8 @@ export interface DeviceMeta {
   androidVersion: string;
   shizukuConnected: boolean;
   appVersion: string;
+  /** True when the Android agent supports unified HTTP-over-WSS proxying (GhostHttpEngine, v0.9.0+). */
+  httpProxy?: boolean;
   connectedAt: string;
   lastSeenAt: string;
 }
@@ -21,6 +23,7 @@ export interface RegisterMessage {
   androidVersion?: string;
   shizukuConnected?: boolean;
   appVersion?: string;
+  httpProxy?: boolean;
 }
 
 export interface PingMessage {
@@ -48,6 +51,31 @@ export interface RpcResponseMessage {
   errorCode?: string;
 }
 
+export interface HttpProxyRequest {
+  method: string;
+  path: string;
+  query?: string;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export interface HttpProxyResponse {
+  status: number;
+  contentType?: string;
+  headers?: Record<string, string>;
+  body: string;
+}
+
+export interface HttpProxyRequestMessage extends HttpProxyRequest {
+  type: "http_req";
+  id: string;
+}
+
+export interface HttpProxyResponseMessage extends HttpProxyResponse {
+  type: "http_res";
+  id: string;
+}
+
 export class DeviceRpcError extends Error {
   constructor(message: string, public readonly code?: string) {
     super(message);
@@ -55,7 +83,11 @@ export class DeviceRpcError extends Error {
   }
 }
 
-export type AgentInboundMessage = RegisterMessage | PingMessage | RpcResponseMessage;
+export type AgentInboundMessage =
+  | RegisterMessage
+  | PingMessage
+  | RpcResponseMessage
+  | HttpProxyResponseMessage;
 
 export interface HubRuntimeConfig {
   guardrailMode: "off" | "standard" | "strict";
@@ -71,6 +103,11 @@ export interface DeviceBridge {
     timeoutMs?: number,
     surface?: RpcSurface
   ): Promise<unknown>;
+  proxyHttp?(
+    deviceId: string | undefined,
+    req: HttpProxyRequest,
+    timeoutMs?: number
+  ): Promise<HttpProxyResponse>;
 }
 
 export interface JsonRpcRequest {

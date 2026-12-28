@@ -67,6 +67,7 @@ fun LanConfigScreen(
     onBack: () -> Unit
 ) {
     val app = AdbGatewayApp.instance
+    val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val cfg by app.configStore.config.collectAsState()
     val running by GatewayForegroundService.running.collectAsState()
@@ -124,10 +125,6 @@ fun LanConfigScreen(
                                 } else {
                                     val updated = cfg.copy(lanPort = parsed)
                                     app.configStore.save(updated)
-                                    if (running && updated.isLanMode()) {
-                                        app.lanMcpServer.stop()
-                                        app.lanMcpServer.start(updated)
-                                    }
                                     scope.launch { snackbarHostState.showSnackbar("已保存") }
                                 }
                             }
@@ -153,19 +150,25 @@ fun LanConfigScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        TextButton(
-                            onClick = {
-                                val updated = app.configStore.regenerateLanToken()
-                                if (running && updated.isLanMode()) {
-                                    app.lanMcpServer.stop()
-                                    app.lanMcpServer.start(updated)
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            TextButton(
+                                onClick = {
+                                    dev.adbgateway.ui.theme.copyToClipboard(ctx, "GhostDroid LAN Token", cfg.lanToken)
+                                    scope.launch { snackbarHostState.showSnackbar("已复制密钥") }
                                 }
-                                scope.launch { snackbarHostState.showSnackbar("已重新生成密钥") }
+                            ) {
+                                Text("复制")
                             }
-                        ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("重置")
+                            TextButton(
+                                onClick = {
+                                    app.configStore.regenerateLanToken()
+                                    scope.launch { snackbarHostState.showSnackbar("已重新生成密钥") }
+                                }
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("重置")
+                            }
                         }
                     }
                 }

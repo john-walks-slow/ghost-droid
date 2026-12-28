@@ -77,30 +77,40 @@ fun ConnectScreen(
 
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
     var selectedClient by remember { mutableStateOf(McpClientKind.UNIVERSAL_JSON) }
+    var multiDeviceRoot by remember { mutableStateOf(false) }
 
     val isRemote = cfg.isRemoteMode()
+    val remoteToken = cfg.effectiveRemoteToken().ifBlank { "<HUB_AUTH_TOKEN>" }
+    val serverName = cfg.deviceName.ifBlank { "ghostdroid" }
     val mcpUrl = if (isRemote) {
-        ClientSnippetBuilder.deriveRemoteMcpUrl(cfg.hubWsUrl)
+        ClientSnippetBuilder.deriveRemoteMcpUrl(
+            hubWsUrl = cfg.hubWsUrl,
+            deviceName = serverName,
+            multiDeviceRoot = multiDeviceRoot
+        )
     } else {
         lanStatus.mcpUrl.ifBlank { "http://<手机IP>:${cfg.lanPort}/mcp" }
     }
-    val mcpToken = if (isRemote) "<HUB_AUTH_TOKEN>" else cfg.lanToken
-    val serverName = cfg.deviceName.ifBlank { "ghostdroid" }
+    val mcpToken = if (isRemote) remoteToken else cfg.lanToken
     val mcpSnippet = ClientSnippetBuilder.buildSnippet(
         client = selectedClient,
-        serverName = if (isRemote) "$serverName-remote" else serverName,
+        serverName = if (isRemote) {
+            if (multiDeviceRoot) "ghostdroid-hub" else "$serverName-remote"
+        } else {
+            serverName
+        },
         mcpUrl = mcpUrl,
         bearerToken = mcpToken
     )
 
     val apiBaseUrl = if (isRemote) {
-        ClientSnippetBuilder.deriveRemoteApiUrl(cfg.hubWsUrl)
+        ClientSnippetBuilder.deriveRemoteApiUrl(cfg.hubWsUrl, serverName)
     } else {
         val host = lanStatus.ipAddress.ifBlank { "<手机IP>" }
         val port = if (lanStatus.port > 0) lanStatus.port else cfg.lanPort
         "http://$host:$port/api/v1"
     }
-    val apiToken = if (isRemote) "<HUB_AUTH_TOKEN>" else cfg.lanToken
+    val apiToken = if (isRemote) remoteToken else cfg.lanToken
     val restSnippet = ClientSnippetBuilder.buildRestQuickstart(apiBaseUrl, apiToken)
 
     Scaffold(
@@ -153,6 +163,24 @@ fun ConnectScreen(
                                 scope.launch { snackbarHostState.showSnackbar("已开启 MCP") }
                             }
                         )
+                    }
+
+                    if (isRemote) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = !multiDeviceRoot,
+                                onClick = { multiDeviceRoot = false },
+                                label = { Text("本机直连") }
+                            )
+                            FilterChip(
+                                selected = multiDeviceRoot,
+                                onClick = { multiDeviceRoot = true },
+                                label = { Text("多设备总入口") }
+                            )
+                        }
                     }
 
                     Row(

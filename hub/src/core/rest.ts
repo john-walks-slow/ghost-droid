@@ -1,13 +1,17 @@
 /**
- * Runtime-agnostic REST API v1 handler for GhostDroid Hub v0.7.0.
+ * Runtime-agnostic REST API v1 router for GhostDroid Hub v0.9.0.
  * Zero Node-only imports — runs identically on Node/VPS and Cloudflare Workers.
  *
- * All device tool calls forward `surface: "api"` over WSS so the Android agent
- * enforces `apiServerEnabled` and `apiCapabilities` filtering consistently with LAN mode.
+ * Unified Architecture (v0.9.0):
+ *  - Device-scoped REST requests (`/api/v1/tools`, `/api/v1/tools/:tool`,
+ *    `/api/v1/devices/:device/tools`, `/api/v1/devices/:device/tools/:tool`)
+ *    proxy directly to the target phone's GhostHttpEngine over WSS (`http_req`/`http_res`).
+ *  - `GET /api/v1/devices` lists all connected devices with ready-to-use `mcpUrl` and `apiUrl`.
+ *  - Automatically falls back to legacy `rpc_req` for pre-v0.9.0 Android agents.
  */
-import { DeviceRpcError, type DeviceBridge } from "./protocol.js";
+import { DeviceRpcError, type DeviceBridge, type DeviceMeta } from "./protocol.js";
 
-export const REST_API_VERSION = "0.7.0";
+export const REST_API_VERSION = "0.9.0";
 export const REST_SERVICE_NAME = "ghostdroid-hub";
 
 export const REST_CORS_HEADERS: Record<string, string> = {
@@ -96,7 +100,7 @@ export function mapRpcErrorToRest(err: unknown): RestResponse {
     return errorResponse(503, "DEVICE_OFFLINE", message);
   }
 
-  if (upperCode === "TIMEOUT" || lowerMsg.includes("rpc timeout")) {
+  if (upperCode === "TIMEOUT" || lowerMsg.includes("rpc timeout") || lowerMsg.includes("proxy timeout")) {
     return errorResponse(504, "TIMEOUT", message);
   }
 
@@ -111,7 +115,8 @@ function resolveTargetDevice(
   bridge: DeviceBridge,
   explicitDevice: string | undefined,
   ctx: RestRequestContext
-): { deviceId: string } | { error: RestResponse } {
+): { deviceId: string; meta?: DeviceMeta } | { error: RestResponse } {
+  const devices = bridge.listDevices();
   const candidate = (
     explicitDevice ||
     ctx.url.searchParams.get("device") ||
@@ -120,10 +125,10 @@ function resolveTargetDevice(
   ).trim();
 
   if (candidate) {
-    return { deviceId: candidate };
+    const meta = devices.find((d) => d.deviceId === candidate);
+    return { deviceId: candidate, meta };
   }
 
-  const devices = bridge.listDevices();
   if (devices.length === 0) {
     return { error: errorResponse(503, "DEVICE_OFFLINE", "No Android devices are currently connected.") };
   }
@@ -137,7 +142,7 @@ function resolveTargetDevice(
       ),
     };
   }
-  return { deviceId: devices[0].deviceId };
+  return { deviceId: devices[0].deviceId, meta: devices[0] };
 }
 
 function decodeSegment(raw: string): string {
@@ -157,66 +162,90 @@ export async function handleRestRequest(
     return null;
   }
 
-  // Public health endpoint matching /health
   if (path === "/api/v1/health" && method === "GET") {
     return okResponse({
       service: REST_SERVICE_NAME,
       version: REST_API_VERSION,
       endpoints: {
         mcp: "/mcp",
+        deviceMcp: "/d/:device/mcp",
         rest: "/api/v1",
         blob: "/blob",
       },
     });
   }
 
-  // All remaining /api/v1/* endpoints require Bearer auth
   if (!ctx.isAuthorized) {
     return errorResponse(401, "UNAUTHORIZED", "Unauthorized: Bearer token required", {
       "WWW-Authenticate": "Bearer",
     });
   }
 
-  // GET /api/v1/devices
   if (path === "/api/v1/devices" && method === "GET") {
-    return okResponse({ devices: bridge.listDevices() });
+    const origin = ctx.url.origin;
+    const devices = bridge.listDevices().map((d) => ({
+      ...d,
+      mcpUrl: `${origin}/d/${encodeURIComponent(d.deviceId)}/mcp`,
+      apiUrl: `${origin}/api/v1/devices/${encodeURIComponent(d.deviceId)}`,
+    }));
+    return okResponse({ devices });
   }
 
-  // GET /api/v1/tools (convenience alias)
   if (path === "/api/v1/tools" && method === "GET") {
     const resolved = resolveTargetDevice(bridge, undefined, ctx);
     if ("error" in resolved) return resolved.error;
-    return invokeToolsList(bridge, resolved.deviceId);
+    return invokeToolsList(bridge, resolved.deviceId, resolved.meta);
   }
 
-  // GET /api/v1/devices/:device/tools
   const deviceToolsMatch = path.match(/^\/api\/v1\/devices\/([^/]+)\/tools$/);
   if (deviceToolsMatch && method === "GET") {
     const deviceId = decodeSegment(deviceToolsMatch[1]);
-    return invokeToolsList(bridge, deviceId);
+    const meta = bridge.listDevices().find((d) => d.deviceId === deviceId);
+    return invokeToolsList(bridge, deviceId, meta);
   }
 
-  // POST /api/v1/devices/:device/tools/:tool
   const deviceToolCallMatch = path.match(/^\/api\/v1\/devices\/([^/]+)\/tools\/([^/]+)$/);
   if (deviceToolCallMatch && method === "POST") {
     const deviceId = decodeSegment(deviceToolCallMatch[1]);
     const tool = decodeSegment(deviceToolCallMatch[2]);
-    return invokeTool(bridge, deviceId, tool, ctx);
+    const meta = bridge.listDevices().find((d) => d.deviceId === deviceId);
+    return invokeTool(bridge, deviceId, meta, tool, ctx);
   }
 
-  // POST /api/v1/tools/:tool (convenience alias)
   const toolCallMatch = path.match(/^\/api\/v1\/tools\/([^/]+)$/);
   if (toolCallMatch && method === "POST") {
     const resolved = resolveTargetDevice(bridge, undefined, ctx);
     if ("error" in resolved) return resolved.error;
     const tool = decodeSegment(toolCallMatch[1]);
-    return invokeTool(bridge, resolved.deviceId, tool, ctx);
+    return invokeTool(bridge, resolved.deviceId, resolved.meta, tool, ctx);
   }
 
   return errorResponse(404, "NOT_FOUND", `REST endpoint not found: ${method} ${path}`);
 }
 
-async function invokeToolsList(bridge: DeviceBridge, deviceId: string): Promise<RestResponse> {
+async function invokeToolsList(
+  bridge: DeviceBridge,
+  deviceId: string,
+  meta?: DeviceMeta
+): Promise<RestResponse> {
+  if (meta?.httpProxy && bridge.proxyHttp) {
+    try {
+      const proxyRes = await bridge.proxyHttp(
+        deviceId,
+        { method: "GET", path: "/api/v1/tools" },
+        DEFAULT_TOOL_TIMEOUT_MS
+      );
+      const parsed = proxyRes.body ? JSON.parse(proxyRes.body) : {};
+      return {
+        status: proxyRes.status,
+        body: parsed,
+        headers: { ...REST_CORS_HEADERS, ...(proxyRes.headers ?? {}) },
+      };
+    } catch (err) {
+      return mapRpcErrorToRest(err);
+    }
+  }
+
   try {
     const raw = await bridge.invokeDevice(deviceId, "tools_list", {}, DEFAULT_TOOL_TIMEOUT_MS, "api");
     let tools: unknown = raw;
@@ -232,11 +261,35 @@ async function invokeToolsList(bridge: DeviceBridge, deviceId: string): Promise<
 async function invokeTool(
   bridge: DeviceBridge,
   deviceId: string,
+  meta: DeviceMeta | undefined,
   tool: string,
   ctx: RestRequestContext
 ): Promise<RestResponse> {
-  let params: Record<string, unknown> = {};
   const rawBody = await ctx.readBodyText();
+
+  if (meta?.httpProxy && bridge.proxyHttp) {
+    try {
+      const proxyRes = await bridge.proxyHttp(
+        deviceId,
+        {
+          method: "POST",
+          path: `/api/v1/tools/${encodeURIComponent(tool)}`,
+          body: rawBody,
+        },
+        resolveToolTimeoutMs(tool)
+      );
+      const parsed = proxyRes.body ? JSON.parse(proxyRes.body) : {};
+      return {
+        status: proxyRes.status,
+        body: parsed,
+        headers: { ...REST_CORS_HEADERS, ...(proxyRes.headers ?? {}) },
+      };
+    } catch (err) {
+      return mapRpcErrorToRest(err);
+    }
+  }
+
+  let params: Record<string, unknown> = {};
   if (rawBody.trim().length > 0) {
     let parsed: unknown;
     try {

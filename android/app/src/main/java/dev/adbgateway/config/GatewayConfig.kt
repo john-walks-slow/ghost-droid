@@ -15,6 +15,7 @@ data class GatewayConfig(
     val hubWsUrl: String = "",
     val deviceName: String = "",
     val deviceToken: String = "",
+    val hubAuthToken: String = "",
     val autoStartOnBoot: Boolean = false,
     @Deprecated("Replaced by capabilities matrix in v0.4.1; kept for legacy JSON deserialization")
     val guardrailPolicy: String = "off",
@@ -36,6 +37,8 @@ data class GatewayConfig(
     fun isLanMode(): Boolean = activeChannel != CHANNEL_REMOTE
 
     fun isRemoteMode(): Boolean = activeChannel == CHANNEL_REMOTE
+
+    fun effectiveRemoteToken(): String = hubAuthToken.trim().ifBlank { deviceToken.trim() }
 
     fun isRemoteConfigured(): Boolean =
         (hubWsUrl.startsWith("ws://") || hubWsUrl.startsWith("wss://")) &&

@@ -128,17 +128,20 @@ fun ApiConfigScreen(
         deriveHubApiBaseUrl(cfg.hubWsUrl)
     }
 
-    val quickstartSnippet = remember(lanBaseUrl, cfg.lanToken) {
-        val tokenValue = cfg.lanToken.ifBlank { "<LAN_TOKEN>" }
-        buildString {
-            appendLine("export GHOSTDROID_URL=\"$lanBaseUrl\"")
-            appendLine("export GHOSTDROID_TOKEN=\"$tokenValue\"")
-            appendLine()
-            appendLine("curl -H \"Authorization: Bearer \$GHOSTDROID_TOKEN\" \\")
-            appendLine("  \"\$GHOSTDROID_URL/tools\"")
-            appendLine()
-            append("gd.sh device_info '{}'")
+    val isRemote = cfg.isRemoteMode()
+    val effectiveApiUrl = remember(isRemote, lanBaseUrl, cfg.hubWsUrl, cfg.deviceName) {
+        if (isRemote) {
+            dev.adbgateway.config.ClientSnippetBuilder.deriveRemoteApiUrl(cfg.hubWsUrl, cfg.deviceName)
+        } else {
+            lanBaseUrl
         }
+    }
+    val effectiveApiToken = remember(isRemote, cfg.hubAuthToken, cfg.deviceToken, cfg.lanToken) {
+        if (isRemote) cfg.effectiveRemoteToken().ifBlank { "<HUB_AUTH_TOKEN>" }
+        else cfg.lanToken.ifBlank { "<LAN_TOKEN>" }
+    }
+    val quickstartSnippet = remember(effectiveApiUrl, effectiveApiToken) {
+        dev.adbgateway.config.ClientSnippetBuilder.buildRestQuickstart(effectiveApiUrl, effectiveApiToken)
     }
 
     Scaffold(
@@ -163,7 +166,7 @@ fun ApiConfigScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // Status Card (surfaceContainerLow, 20dp radius)
-            val isActive = cfg.apiServerEnabled && lanStatus.state == LanState.RUNNING
+            val isActive = cfg.apiServerEnabled && if (isRemote) wssState == WssState.ONLINE else lanStatus.state == LanState.RUNNING
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -203,7 +206,10 @@ fun ApiConfigScreen(
                                 Text(
                                     text = when {
                                         !cfg.apiServerEnabled -> "已停止"
-                                        lanStatus.state == LanState.RUNNING -> "运行中"
+                                        isRemote && wssState == WssState.ONLINE -> "运行中 · 远程"
+                                        isRemote && wssState == WssState.CONNECTING -> "连接中 · 远程"
+                                        isRemote -> "待连接 · 远程"
+                                        lanStatus.state == LanState.RUNNING -> "运行中 · 局域网"
                                         lanStatus.state == LanState.STARTING -> "启动中"
                                         lanStatus.state == LanState.ERROR -> "异常"
                                         else -> "待启动"
@@ -260,7 +266,7 @@ fun ApiConfigScreen(
                                 if (enabled) {
                                     if (!running) {
                                         GatewayForegroundService.start(ctx)
-                                    } else if (lanStatus.state != LanState.RUNNING && lanStatus.state != LanState.STARTING) {
+                                    } else if (updated.isLanMode() && lanStatus.state != LanState.RUNNING && lanStatus.state != LanState.STARTING) {
                                         app.lanMcpServer.start(updated)
                                     }
                                 } else {

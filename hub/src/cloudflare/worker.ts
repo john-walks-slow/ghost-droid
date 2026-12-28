@@ -12,7 +12,7 @@ import {
   isValidBlobId,
   sanitizeFilename,
 } from "../core/blob.js";
-import { handleMcpRpc, SERVER_INFO } from "../core/mcp.js";
+import { handleDirectDeviceMcp, handleMcpRpc, SERVER_INFO } from "../core/mcp.js";
 import {
   PAIRING_TTL_SECONDS,
   createPairingRecord,
@@ -31,6 +31,9 @@ import {
   type AgentInboundMessage,
   type DeviceBridge,
   type DeviceMeta,
+  type HttpProxyRequest,
+  type HttpProxyRequestMessage,
+  type HttpProxyResponse,
   type HubRuntimeConfig,
   type JsonRpcRequest,
   type RpcRequestMessage,
@@ -209,6 +212,49 @@ export class HubDurableObject implements DeviceBridge {
     });
   }
 
+  proxyHttp(
+    deviceId: string | undefined,
+    req: HttpProxyRequest,
+    timeoutMs = 60_000
+  ): Promise<HttpProxyResponse> {
+    const sockets = this.getRegisteredSockets();
+    const target = deviceId ? sockets.find((s) => s.meta.deviceId === deviceId) : sockets[0];
+    if (!target) {
+      const online = sockets.map((s) => s.meta.deviceId).join(", ") || "none";
+      throw new Error(
+        deviceId ? `Device '${deviceId}' is not connected. Online: ${online}` : "No Android devices connected."
+      );
+    }
+    const reqId = crypto.randomUUID();
+    const frame: HttpProxyRequestMessage = {
+      type: "http_req",
+      id: reqId,
+      method: req.method,
+      path: req.path,
+      ...(req.query ? { query: req.query } : {}),
+      ...(req.headers && Object.keys(req.headers).length > 0 ? { headers: req.headers } : {}),
+      ...(req.body !== undefined ? { body: req.body } : {}),
+    };
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(reqId);
+        reject(new Error(`HTTP proxy timeout (${timeoutMs}ms) on '${target.meta.deviceId}' for '${req.method} ${req.path}'`));
+      }, timeoutMs);
+      this.pending.set(reqId, {
+        resolve: (v) => resolve(v as HttpProxyResponse),
+        reject,
+        timer,
+      });
+      try {
+        target.ws.send(JSON.stringify(frame));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(reqId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
@@ -241,7 +287,7 @@ export class HubDurableObject implements DeviceBridge {
       return Response.json({
         status: "ok",
         service: SERVER_INFO.name,
-        version: "0.7.0",
+        version: "0.9.0",
         pairing_code_enabled: true,
         runtime: "cloudflare-workers-hibernatable",
         connectedDevices: this.getRegisteredSockets().length,
@@ -557,15 +603,60 @@ export class HubDurableObject implements DeviceBridge {
       return Response.json({ deviceName: name, hubWsUrl: wsUrl, pairingUri: buildPairingUri(wsUrl, token, name) });
     }
 
+    // Per-device direct MCP endpoint: /d/:device/mcp (100% transparent HTTP-over-WSS passthrough)
+    const directMcpMatch = path.match(/^\/d\/([^/]+)\/mcp$/);
+    const pinnedDevice = directMcpMatch
+      ? decodeURIComponent(directMcpMatch[1])
+      : path === "/mcp"
+        ? (url.searchParams.get("device") ?? request.headers.get("X-GhostDroid-Device") ?? "").trim()
+        : "";
+
+    if (directMcpMatch || (path === "/mcp" && pinnedDevice)) {
+      try {
+        const bodyText = request.method === "POST" ? await request.text() : "";
+        const forwardHeaders: Record<string, string> = {};
+        const sid = request.headers.get("Mcp-Session-Id");
+        if (sid) forwardHeaders["mcp-session-id"] = sid;
+        const accept = request.headers.get("Accept");
+        if (accept) forwardHeaders["accept"] = accept;
+        const proxied = await handleDirectDeviceMcp(
+          this,
+          pinnedDevice,
+          request.method,
+          bodyText,
+          forwardHeaders,
+          this.runtime()
+        );
+        const respHeaders: Record<string, string> = {
+          ...REST_CORS_HEADERS,
+          ...(proxied.headers ?? {}),
+        };
+        if (!respHeaders["Mcp-Session-Id"]) {
+          respHeaders["Mcp-Session-Id"] = sid ?? crypto.randomUUID();
+        }
+        if (proxied.status === 204 || proxied.status === 202) {
+          return new Response(null, { status: proxied.status, headers: respHeaders });
+        }
+        respHeaders["Content-Type"] = proxied.contentType ?? "application/json; charset=utf-8";
+        return new Response(proxied.body, { status: proxied.status, headers: respHeaders });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return Response.json(
+          { jsonrpc: "2.0", id: null, error: { code: -32000, message: msg } },
+          { status: 503, headers: REST_CORS_HEADERS }
+        );
+      }
+    }
+
     if (path === "/mcp") {
-      if (request.method === "DELETE") return new Response(null, { status: 204 });
-      if (request.method !== "POST") return Response.json({ error: "Use POST" }, { status: 405 });
+      if (request.method === "DELETE") return new Response(null, { status: 204, headers: REST_CORS_HEADERS });
+      if (request.method !== "POST") return Response.json({ error: "Use POST" }, { status: 405, headers: REST_CORS_HEADERS });
       const rpc = (await request.json()) as JsonRpcRequest;
-      const resp = await handleMcpRpc(this, rpc, this.runtime());
-      if (!resp) return new Response(null, { status: 202 });
+      const resp = await handleMcpRpc(this, rpc, this.runtime(), url.origin);
+      if (!resp) return new Response(null, { status: 202, headers: REST_CORS_HEADERS });
       return Response.json(resp, {
         headers: {
-          "Access-Control-Allow-Origin": "*",
+          ...REST_CORS_HEADERS,
           "Mcp-Session-Id": request.headers.get("Mcp-Session-Id") ?? crypto.randomUUID(),
         },
       });
@@ -605,7 +696,8 @@ export class HubDurableObject implements DeviceBridge {
         model: msg.model || "Android",
         androidVersion: msg.androidVersion || "unknown",
         shizukuConnected: Boolean(msg.shizukuConnected),
-        appVersion: msg.appVersion || "0.3.2",
+        appVersion: msg.appVersion || "0.9.0",
+        httpProxy: Boolean(msg.httpProxy),
         connectedAt: now,
         lastSeenAt: now,
       };
@@ -635,6 +727,19 @@ export class HubDurableObject implements DeviceBridge {
       this.pending.delete(msg.id);
       if (msg.ok) pending.resolve(msg.result);
       else pending.reject(new DeviceRpcError(msg.error || msg.errorCode || "Device RPC failed", msg.errorCode));
+    }
+
+    if (msg.type === "http_res") {
+      const pending = this.pending.get(msg.id);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pending.delete(msg.id);
+      pending.resolve({
+        status: msg.status,
+        contentType: msg.contentType,
+        headers: msg.headers,
+        body: msg.body,
+      });
     }
   }
 

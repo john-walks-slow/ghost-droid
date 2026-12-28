@@ -128,11 +128,8 @@ test("v0.3 NodeHub: Reverse WSS multi-device auto-registration + Streamable HTTP
     assert.ok(sid);
     const initJson = await initResp.json();
     assert.equal(initJson.result.serverInfo.name, "ghostdroid-hub");
-    assert.equal(initJson.result.serverInfo.version, "0.8.0");
-    assert.ok(initJson.result.instructions.includes("GhostDroid controls a real Android device via Shizuku (UID 2000)."));
-    assert.ok(initJson.result.instructions.includes("CAPABILITY_DISABLED"));
-    assert.ok(initJson.result.instructions.includes("HUMAN_TAKEOVER_ACTIVE"));
-    assert.ok(initJson.result.instructions.includes("sms"));
+    assert.equal(initJson.result.serverInfo.version, "0.9.0");
+    assert.ok(initJson.result.instructions.includes("GhostDroid v0.9.0"));
     assert.ok(initJson.result.instructions.includes("file_transfer"));
     assert.ok(initJson.result.instructions.includes("/blob"));
 
@@ -574,8 +571,8 @@ test("v0.7.0 NodeHub: REST API v1 endpoints, surface='api' forwarding, aliases, 
     assert.deepEqual(healthJson, {
       ok: true,
       service: "ghostdroid-hub",
-      version: "0.7.0",
-      endpoints: { mcp: "/mcp", rest: "/api/v1", blob: "/blob" },
+      version: "0.9.0",
+      endpoints: { mcp: "/mcp", deviceMcp: "/d/:device/mcp", rest: "/api/v1", blob: "/blob" },
     });
 
     // 2. OPTIONS preflight includes X-GhostDroid-Device
@@ -741,3 +738,184 @@ test("v0.7.0 NodeHub: REST API v1 endpoints, surface='api' forwarding, aliases, 
   }
 });
 
+test("v0.9.0 Unified HTTP-over-WSS proxy & multi-device routing (/d/:device/mcp + root /mcp + REST)", async () => {
+  const hubToken = "test-hub-v090";
+  const hub = new NodeHub({
+    host: "127.0.0.1",
+    port: 0,
+    hubAuthToken: hubToken,
+    deviceEnrollToken: hubToken,
+    runtime: { guardrailMode: "off", preferredDisplay: "virtual" },
+  });
+  const { port } = await hub.listen();
+
+  const makeMockProxyAgent = (deviceId) =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/agent/ws`);
+      ws.on("open", () => {
+        ws.send(JSON.stringify({
+          type: "register",
+          deviceId,
+          token: hubToken,
+          model: `Mock ${deviceId}`,
+          androidVersion: "17",
+          shizukuConnected: true,
+          appVersion: "0.9.0",
+          httpProxy: true,
+        }));
+      });
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf-8"));
+        if (msg.type === "registered") {
+          resolve(ws);
+          return;
+        }
+        if (msg.type === "http_req") {
+          if (msg.path === "/mcp" && msg.method === "POST") {
+            const rpc = JSON.parse(msg.body);
+            if (rpc.method === "initialize") {
+              ws.send(JSON.stringify({
+                type: "http_res",
+                id: msg.id,
+                status: 200,
+                headers: { "Mcp-Session-Id": `sid-${deviceId}` },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: {
+                    protocolVersion: "2025-03-26",
+                    capabilities: { tools: {} },
+                    serverInfo: { name: "ghostdroid", version: "0.9.0" },
+                    instructions: `Engine on ${deviceId}`,
+                  },
+                }),
+              }));
+              return;
+            }
+            if (rpc.method === "tools/list") {
+              ws.send(JSON.stringify({
+                type: "http_res",
+                id: msg.id,
+                status: 200,
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: {
+                    tools: [
+                      {
+                        name: "camera",
+                        description: "Capture photo",
+                        inputSchema: { type: "object", properties: { action: { type: "string" } } },
+                      },
+                    ],
+                  },
+                }),
+              }));
+              return;
+            }
+            if (rpc.method === "tools/call") {
+              ws.send(JSON.stringify({
+                type: "http_res",
+                id: msg.id,
+                status: 200,
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: {
+                    content: [
+                      { type: "text", text: JSON.stringify({ ok: true, from: deviceId, tool: rpc.params.name }) },
+                      { type: "image", data: "ZmFrZS1qcGVn", mimeType: "image/jpeg" },
+                    ],
+                    isError: false,
+                  },
+                }),
+              }));
+              return;
+            }
+          }
+          if (msg.path === "/api/v1/tools" && msg.method === "GET") {
+            ws.send(JSON.stringify({
+              type: "http_res",
+              id: msg.id,
+              status: 200,
+              body: JSON.stringify({ ok: true, device: deviceId, tools: [{ name: "camera" }] }),
+            }));
+            return;
+          }
+        }
+      });
+      ws.on("error", reject);
+    });
+
+  const wsPixel = await makeMockProxyAgent("pixel");
+  const wsXiaomi = await makeMockProxyAgent("xiaomi");
+
+  try {
+    const authHeaders = {
+      Authorization: `Bearer ${hubToken}`,
+      "Content-Type": "application/json",
+    };
+
+    // 1. GET /api/v1/devices exposes per-device mcpUrl and apiUrl
+    const devRes = await fetch(`http://127.0.0.1:${port}/api/v1/devices`, { headers: authHeaders });
+    const devBody = await devRes.json();
+    assert.equal(devRes.status, 200);
+    assert.equal(devBody.devices.length, 2);
+    const pixelMeta = devBody.devices.find((d) => d.deviceId === "pixel");
+    assert.equal(pixelMeta.httpProxy, true);
+    assert.equal(pixelMeta.mcpUrl, `http://127.0.0.1:${port}/d/pixel/mcp`);
+    assert.equal(pixelMeta.apiUrl, `http://127.0.0.1:${port}/api/v1/devices/pixel`);
+
+    // 2. Direct per-device MCP (/d/xiaomi/mcp) is 100% transparent passthrough
+    const directRes = await fetch(`http://127.0.0.1:${port}/d/xiaomi/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "camera", arguments: { action: "photo" } } }),
+    });
+    assert.equal(directRes.status, 200);
+    const directBody = await directRes.json();
+    assert.equal(directBody.result.content.length, 2);
+    assert.equal(directBody.result.content[1].type, "image");
+    assert.equal(JSON.parse(directBody.result.content[0].text).from, "xiaomi");
+
+    // 3. Multi-device root /mcp tools/list injects live device_id enum
+    const listRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list", params: {} }),
+    });
+    const listBody = await listRes.json();
+    const camTool = listBody.result.tools.find((t) => t.name === "camera");
+    assert.deepEqual(camTool.inputSchema.properties.device_id.enum.sort(), ["pixel", "xiaomi"]);
+
+    // 4. Multi-device root /mcp routes tools/call by device_id & returns native image block from phone engine
+    const callRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "camera", arguments: { device_id: "pixel", action: "photo" } } }),
+    });
+    const callBody = await callRes.json();
+    assert.equal(callBody.result.content[1].type, "image");
+    assert.equal(JSON.parse(callBody.result.content[0].text).from, "pixel");
+
+    // 5. Omitting device_id on multi-device root /mcp returns clear AMBIGUOUS_DEVICE error
+    const ambRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "camera", arguments: {} } }),
+    });
+    const ambBody = await ambRes.json();
+    assert.equal(ambBody.result.isError, true);
+    assert.match(ambBody.result.content[0].text, /AMBIGUOUS_DEVICE/);
+
+    // 6. Per-device REST proxies directly to phone engine
+    const restRes = await fetch(`http://127.0.0.1:${port}/api/v1/devices/pixel/tools`, { headers: authHeaders });
+    const restBody = await restRes.json();
+    assert.equal(restRes.status, 200);
+    assert.equal(restBody.device, "pixel");
+  } finally {
+    wsPixel.close();
+    wsXiaomi.close();
+    await hub.close();
+  }
+});

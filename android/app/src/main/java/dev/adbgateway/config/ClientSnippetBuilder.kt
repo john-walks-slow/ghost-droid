@@ -1,6 +1,7 @@
 package dev.adbgateway.config
 
 import android.net.Uri
+import java.net.URLEncoder
 
 enum class McpClientKind(val label: String, val hint: String) {
     UNIVERSAL_JSON("Cursor / 通用", "写入 MCP 客户端配置文件"),
@@ -23,35 +24,58 @@ object ClientSnippetBuilder {
         return uri?.host?.takeIf { it.isNotBlank() }.orEmpty()
     }
 
-    fun deriveRemoteMcpUrl(hubWsUrl: String): String {
+    private fun deriveRemoteOrigin(hubWsUrl: String): String? {
         val trimmed = hubWsUrl.trim()
-        if (trimmed.isBlank()) return "https://<YOUR_HUB>/mcp"
-        val uri = runCatching { Uri.parse(trimmed) }.getOrNull()
-        val scheme = when (uri?.scheme?.lowercase()) {
+        if (trimmed.isBlank()) return null
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
+        val scheme = when (uri.scheme?.lowercase()) {
             "ws" -> "http"
             else -> "https"
         }
-        val host = uri?.host?.takeIf { it.isNotBlank() } ?: return "https://<YOUR_HUB>/mcp"
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
         val portPart = uri.port.takeIf { it > 0 && it != 80 && it != 443 }?.let { ":$it" }.orEmpty()
-        return "$scheme://$host$portPart/mcp"
+        return "$scheme://$host$portPart"
     }
 
-    fun deriveRemoteApiUrl(hubWsUrl: String): String {
-        val trimmed = hubWsUrl.trim()
-        if (trimmed.isBlank()) return "https://<YOUR_HUB>/api/v1"
-        val uri = runCatching { Uri.parse(trimmed) }.getOrNull()
-        val scheme = when (uri?.scheme?.lowercase()) {
-            "ws" -> "http"
-            else -> "https"
+    /**
+     * Derives the Remote MCP endpoint URL.
+     * - When [deviceName] is provided and [multiDeviceRoot] is false, returns `/d/<device>/mcp`
+     *   (direct transparent passthrough to this phone's engine, zero ambiguity with multiple devices).
+     * - When [multiDeviceRoot] is true (or [deviceName] is blank), returns `/mcp`
+     *   (Hub multi-device root exposing `list_devices` + `device_id` routing across all paired phones).
+     */
+    fun deriveRemoteMcpUrl(
+        hubWsUrl: String,
+        deviceName: String = "",
+        multiDeviceRoot: Boolean = false
+    ): String {
+        val origin = deriveRemoteOrigin(hubWsUrl) ?: return "https://<YOUR_HUB>/mcp"
+        val cleanName = deviceName.trim()
+        return if (!multiDeviceRoot && cleanName.isNotEmpty()) {
+            val encoded = URLEncoder.encode(cleanName, "UTF-8").replace("+", "%20")
+            "$origin/d/$encoded/mcp"
+        } else {
+            "$origin/mcp"
         }
-        val host = uri?.host?.takeIf { it.isNotBlank() } ?: return "https://<YOUR_HUB>/api/v1"
-        val portPart = uri.port.takeIf { it > 0 && it != 80 && it != 443 }?.let { ":$it" }.orEmpty()
-        return "$scheme://$host$portPart/api/v1"
     }
+
+    fun deriveRemoteApiUrl(hubWsUrl: String, deviceName: String = ""): String {
+        val origin = deriveRemoteOrigin(hubWsUrl) ?: return "https://<YOUR_HUB>/api/v1"
+        val cleanName = deviceName.trim()
+        return if (cleanName.isNotEmpty()) {
+            val encoded = URLEncoder.encode(cleanName, "UTF-8").replace("+", "%20")
+            "$origin/api/v1/devices/$encoded"
+        } else {
+            "$origin/api/v1"
+        }
+    }
+
+    private fun shellSingleQuote(value: String): String =
+        "'" + value.replace("'", "'\"'\"'") + "'"
 
     fun buildRestQuickstart(baseUrl: String, token: String): String = buildString {
-        appendLine("export GHOSTDROID_URL=\"$baseUrl\"")
-        appendLine("export GHOSTDROID_TOKEN=\"$token\"")
+        appendLine("export GHOSTDROID_URL=${shellSingleQuote(baseUrl)}")
+        appendLine("export GHOSTDROID_TOKEN=${shellSingleQuote(token)}")
         appendLine()
         appendLine("curl -H \"Authorization: Bearer \$GHOSTDROID_TOKEN\" \\")
         appendLine("  \"\$GHOSTDROID_URL/tools\"")
@@ -82,7 +106,7 @@ object ClientSnippetBuilder {
             """.trimIndent()
 
             McpClientKind.CLAUDE_CODE ->
-                "claude mcp add --transport http $safeName $mcpUrl --header \"Authorization: Bearer $bearerToken\""
+                "claude mcp add --transport http $safeName ${shellSingleQuote(mcpUrl)} --header ${shellSingleQuote("Authorization: Bearer $bearerToken")}"
 
             McpClientKind.CODEX -> """
                 [mcp_servers.$safeName]

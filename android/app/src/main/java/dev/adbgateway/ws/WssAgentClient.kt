@@ -4,6 +4,8 @@ import android.os.Build
 import dev.adbgateway.BuildConfig
 import dev.adbgateway.config.GatewayConfig
 import dev.adbgateway.config.GatewayConfigStore
+import dev.adbgateway.http.EngineHttpRequest
+import dev.adbgateway.http.GhostHttpEngine
 import dev.adbgateway.log.AuditLogStore
 import dev.adbgateway.rpc.DeviceRpcDispatcher
 import dev.adbgateway.rpc.RpcSurface
@@ -26,6 +28,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -39,6 +42,7 @@ enum class WssState { STOPPED, CONNECTING, ONLINE, ERROR }
 
 class WssAgentClient(
     private val dispatcher: DeviceRpcDispatcher,
+    private val httpEngine: GhostHttpEngine,
     private val shizuku: ShizukuManager,
     private val configStore: GatewayConfigStore,
     private val auditLog: AuditLogStore
@@ -80,7 +84,6 @@ class WssAgentClient(
         }
         val key = endpointKey(cfg)
         synchronized(socketLock) {
-            // Idempotent start: never tear down an already healthy or in-flight socket for the same endpoint
             if (wanted.get() &&
                 activeSocket != null &&
                 activeEndpointKey == key &&
@@ -151,6 +154,8 @@ class WssAgentClient(
                     put("androidVersion", Build.VERSION.RELEASE ?: "unknown")
                     put("shizukuConnected", shizuku.state.value == ShizukuState.CONNECTED)
                     put("appVersion", BuildConfig.VERSION_NAME)
+                    // Advertise unified HTTP-over-WSS engine support to Hub
+                    put("httpProxy", true)
                 }
                 webSocket.send(reg.toString())
             }
@@ -167,7 +172,6 @@ class WssAgentClient(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 synchronized(socketLock) {
-                    // Critical: ignore callbacks from stale/replaced sockets so they never kill the active connection
                     if (activeSocket !== webSocket) return
                     heartbeatJob?.cancel()
                     heartbeatJob = null
@@ -185,7 +189,6 @@ class WssAgentClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 synchronized(socketLock) {
-                    // Critical: ignore failures from stale/cancelled sockets so they never trigger a reconnect loop
                     if (activeSocket !== webSocket) return
                     heartbeatJob?.cancel()
                     heartbeatJob = null
@@ -195,7 +198,6 @@ class WssAgentClient(
             }
         })
         activeSocket = socket
-        // Cancel previous socket AFTER assigning the new activeSocket so its async onFailure is cleanly ignored
         previous?.cancel()
     }
 
@@ -269,6 +271,20 @@ class WssAgentClient(
             "pong" -> {
                 missedPongs.set(0)
             }
+            "http_req" -> {
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return
+                val method = obj["method"]?.jsonPrimitive?.contentOrNull ?: "POST"
+                val path = obj["path"]?.jsonPrimitive?.contentOrNull ?: "/mcp"
+                val query = obj["query"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val body = obj["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val headersObj = runCatching { obj["headers"]?.jsonObject }.getOrNull()
+                val headers = buildMap<String, String> {
+                    headersObj?.forEach { (k, v) ->
+                        v.jsonPrimitive.contentOrNull?.let { put(k, it) }
+                    }
+                }
+                dispatchHttpProxy(ws, id, method, path, query, headers, body)
+            }
             "rpc_req" -> {
                 val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return
                 val method = obj["method"]?.jsonPrimitive?.contentOrNull ?: ""
@@ -276,6 +292,59 @@ class WssAgentClient(
                 val surface = RpcSurface.fromWire(obj["surface"]?.jsonPrimitive?.contentOrNull)
                 dispatchRpc(ws, id, method, params, surface)
             }
+        }
+    }
+
+    private suspend fun dispatchHttpProxy(
+        ws: WebSocket,
+        id: String,
+        method: String,
+        path: String,
+        query: String,
+        headers: Map<String, String>,
+        body: String
+    ) {
+        try {
+            val resp = httpEngine.handle(
+                EngineHttpRequest(
+                    method = method,
+                    path = path,
+                    query = query,
+                    headers = headers,
+                    body = body,
+                    transport = "hub"
+                )
+            )
+            val wire = buildJsonObject {
+                put("type", "http_res")
+                put("id", id)
+                put("status", resp.status)
+                put("contentType", resp.contentType)
+                put("body", resp.body)
+                if (resp.headers.isNotEmpty()) {
+                    putJsonObject("headers") {
+                        resp.headers.forEach { (k, v) -> put(k, v) }
+                    }
+                }
+            }
+            ws.send(wire.toString())
+        } catch (t: Throwable) {
+            auditLog.add("ERR", "HTTP proxy $method $path: ${t.message}", isError = true)
+            val errBody = buildJsonObject {
+                put("ok", false)
+                putJsonObject("error") {
+                    put("code", "INTERNAL_ERROR")
+                    put("message", t.message ?: t.javaClass.simpleName)
+                }
+            }.toString()
+            val wire = buildJsonObject {
+                put("type", "http_res")
+                put("id", id)
+                put("status", 500)
+                put("contentType", "application/json; charset=utf-8")
+                put("body", errBody)
+            }
+            ws.send(wire.toString())
         }
     }
 
