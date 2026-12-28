@@ -162,9 +162,9 @@ fun CapabilitiesScreen(
                         val missingText = if (showMissingWarning) {
                             val first = missingPerms.first()
                             when {
-                                first == PermissionId.SHIZUKU && shizukuState == ShizukuState.NOT_RUNNING -> "Shizuku 未运行，前往授权"
-                                first == PermissionId.SHIZUKU && shizukuState == ShizukuState.PERMISSION_REQUIRED -> "Shizuku 未授权，前往授权"
-                                else -> "缺少 ${missingPerms.joinToString("、") { it.label }}，前往授权"
+                                first == PermissionId.SHIZUKU && shizukuState == ShizukuState.NOT_RUNNING -> "Shizuku 未运行，点击授权"
+                                first == PermissionId.SHIZUKU && shizukuState == ShizukuState.PERMISSION_REQUIRED -> "Shizuku 未授权，点击授权"
+                                else -> "缺少 ${missingPerms.joinToString("、") { it.label }}，点击授权"
                             }
                         } else {
                             null
