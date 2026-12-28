@@ -11,39 +11,22 @@ import dev.adbgateway.rpc.DeviceRpcDispatcher
 import dev.adbgateway.shizuku.ShizukuManager
 import dev.adbgateway.ws.PairingClient
 import dev.adbgateway.ws.WssAgentClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class AdbGatewayApp : Application() {
-    lateinit var configStore: GatewayConfigStore
-        private set
-    lateinit var auditLog: AuditLogStore
-        private set
-    lateinit var shizukuManager: ShizukuManager
-        private set
-    lateinit var deviceRegistry: DeviceRegistry
-        private set
-    lateinit var capabilitiesProvider: CapabilitiesProvider
-        private set
-    lateinit var overlayManager: AiControlOverlayManager
-        private set
-    lateinit var rpcDispatcher: DeviceRpcDispatcher
-        private set
-    lateinit var wssClient: WssAgentClient
-        private set
-    lateinit var lanMcpServer: LanMcpServer
-        private set
-    lateinit var pairingClient: PairingClient
-        private set
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    override fun onCreate() {
-        super.onCreate()
-        instance = this
-        configStore = GatewayConfigStore(this)
-        auditLog = AuditLogStore()
-        shizukuManager = ShizukuManager(this)
-        deviceRegistry = DeviceRegistry(shizukuManager)
-        capabilitiesProvider = CapabilitiesProvider(this, shizukuManager)
-        overlayManager = AiControlOverlayManager(this, configStore)
-        rpcDispatcher = DeviceRpcDispatcher(
+    val configStore: GatewayConfigStore by lazy { GatewayConfigStore(this) }
+    val auditLog: AuditLogStore by lazy { AuditLogStore() }
+    val shizukuManager: ShizukuManager by lazy { ShizukuManager(this) }
+    val deviceRegistry: DeviceRegistry by lazy { DeviceRegistry(shizukuManager) }
+    val capabilitiesProvider: CapabilitiesProvider by lazy { CapabilitiesProvider(this, shizukuManager) }
+    val overlayManager: AiControlOverlayManager by lazy { AiControlOverlayManager(this, configStore) }
+    val rpcDispatcher: DeviceRpcDispatcher by lazy {
+        DeviceRpcDispatcher(
             registry = deviceRegistry,
             shizuku = shizukuManager,
             configStore = configStore,
@@ -52,10 +35,18 @@ class AdbGatewayApp : Application() {
             capabilitiesProvider = capabilitiesProvider,
             overlayManager = overlayManager
         )
-        wssClient = WssAgentClient(rpcDispatcher, shizukuManager, configStore, auditLog)
-        lanMcpServer = LanMcpServer(this, rpcDispatcher, auditLog)
-        pairingClient = PairingClient(wssClient.okHttpClient)
-        shizukuManager.init()
+    }
+    val wssClient: WssAgentClient by lazy { WssAgentClient(rpcDispatcher, shizukuManager, configStore, auditLog) }
+    val lanMcpServer: LanMcpServer by lazy { LanMcpServer(this, rpcDispatcher, auditLog) }
+    val pairingClient: PairingClient by lazy { PairingClient(wssClient.okHttpClient) }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        // Keep cold-start main thread completely free of OkHttp/TLS/Binder IPC work
+        appScope.launch {
+            shizukuManager.init()
+        }
     }
 
     companion object {

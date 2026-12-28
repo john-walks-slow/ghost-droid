@@ -67,6 +67,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -86,6 +87,7 @@ import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.config.CapabilityId
 import dev.adbgateway.config.ClientSnippetBuilder
 import dev.adbgateway.config.GatewayConfig
+import dev.adbgateway.config.PermissionId
 import dev.adbgateway.lan.LanState
 import dev.adbgateway.service.GatewayForegroundService
 import dev.adbgateway.shizuku.ShizukuState
@@ -101,8 +103,10 @@ import dev.adbgateway.ui.theme.ghostRunningGreen
 import dev.adbgateway.ui.theme.ghostWarningColor
 import dev.adbgateway.ui.theme.ghostWarningContainer
 import dev.adbgateway.ws.WssState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class RuntimeBadgeState { HIDDEN, CHECKING, WARNING, RECONNECTING, RUNNING }
 
@@ -139,7 +143,7 @@ fun HomeScreen(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                app.shizukuManager.refreshState()
+                scope.launch(Dispatchers.IO) { app.shizukuManager.refreshState() }
                 permRefreshTick++
             }
         }
@@ -147,24 +151,15 @@ fun HomeScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    var elapsedSec by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(running, startedAtMs) {
-        if (!running || startedAtMs <= 0L) {
-            elapsedSec = 0L
-        } else {
-            while (true) {
-                elapsedSec = ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(0L)
-                delay(1000L)
-            }
-        }
-    }
-
     val shizukuChecking = shizukuState == ShizukuState.BINDING
     val shizukuNeedsAction = remember(cfg, shizukuState) {
         PermissionChecker.needsShizukuWarning(cfg, shizukuState)
     }
-    val missingOptionalPerms = remember(permRefreshTick, cfg, shizukuState) {
-        PermissionChecker.missingActiveOtherPermissions(ctx, cfg, shizukuState)
+    var missingOptionalPerms by remember { mutableStateOf<List<PermissionId>>(emptyList()) }
+    LaunchedEffect(permRefreshTick, cfg, shizukuState) {
+        missingOptionalPerms = withContext(Dispatchers.IO) {
+            PermissionChecker.missingActiveOtherPermissions(ctx, cfg, shizukuState)
+        }
     }
 
     val isRemote = cfg.isRemoteMode()
@@ -334,13 +329,16 @@ fun HomeScreen(
                         transitionSpec = { GhostMotion.labelSwap() },
                         label = "fabText"
                     ) { isRunning ->
-                        Text(
-                            text = if (isRunning) formatUptime(elapsedSec) else "启动",
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontWeight = FontWeight.SemiBold,
-                                fontFeatureSettings = "tnum"
+                        if (isRunning) {
+                            UptimeLabel(startedAtMs = startedAtMs)
+                        } else {
+                            Text(
+                                text = "启动",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             )
-                        )
+                        }
                     }
                 }
             )
@@ -874,6 +872,32 @@ private fun InterfaceBentoCard(
             }
         }
     }
+}
+
+@Composable
+private fun UptimeLabel(startedAtMs: Long) {
+    var elapsedSec by remember(startedAtMs) {
+        mutableLongStateOf(
+            if (startedAtMs > 0L) ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(0L) else 0L
+        )
+    }
+    LaunchedEffect(startedAtMs) {
+        if (startedAtMs <= 0L) {
+            elapsedSec = 0L
+        } else {
+            while (true) {
+                elapsedSec = ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(0L)
+                delay(1000L)
+            }
+        }
+    }
+    Text(
+        text = formatUptime(elapsedSec),
+        style = MaterialTheme.typography.labelLarge.copy(
+            fontWeight = FontWeight.SemiBold,
+            fontFeatureSettings = "tnum"
+        )
+    )
 }
 
 private fun formatUptime(sec: Long): String {

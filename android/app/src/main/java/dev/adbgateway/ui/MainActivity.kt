@@ -11,7 +11,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -116,9 +115,9 @@ private fun GhostDroidRoot() {
 
     val showOnboarding = forceOnboarding || !cfg.onboardingCompleted
 
-    // Depth scrim over receding base layer during subpage push/pop (Android 15 / Pixel native feel)
+    // Depth scrim over the entire receding Tab Shell (including NavigationBar) during subpage transitions
     val baseLayerScrimAlpha by animateFloatAsState(
-        targetValue = if (activeSubPage != ActiveSubPage.NONE) 0.14f else 0f,
+        targetValue = if (activeSubPage != ActiveSubPage.NONE) 0.16f else 0f,
         animationSpec = tween(
             durationMillis = if (activeSubPage != ActiveSubPage.NONE) 380 else 340,
             easing = if (activeSubPage != ActiveSubPage.NONE) {
@@ -153,132 +152,131 @@ private fun GhostDroidRoot() {
                     }
                 )
             } else {
-                Scaffold(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                    bottomBar = {
-                        AnimatedVisibility(
-                            visible = activeSubPage == ActiveSubPage.NONE,
-                            enter = GhostMotion.bottomBarEnter(),
-                            exit = GhostMotion.bottomBarExit()
-                        ) {
-                            NavigationBar {
-                                NavigationBarItem(
-                                    selected = selectedTab == 0,
-                                    onClick = { selectedTab = 0 },
-                                    icon = { Icon(Icons.Rounded.Home, contentDescription = "主页") },
-                                    label = { Text("主页") }
-                                )
+                // NavigationBar lives INSIDE ActiveSubPage.NONE so full-screen subpages always slide
+                // strictly ABOVE the bottom bar, while the entire Tab Shell recedes with uniform scrim.
+                AnimatedContent(
+                    targetState = activeSubPage,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.surface),
+                    transitionSpec = {
+                        val pushing = targetState != ActiveSubPage.NONE
+                        if (pushing) GhostMotion.forwardPush() else GhostMotion.backwardPop()
+                    },
+                    label = "subpageTransition"
+                ) { page ->
+                    when (page) {
+                        ActiveSubPage.CONNECT -> ConnectScreen(
+                            snackbarHostState = snackbarHostState,
+                            initialTab = connectInitialTab,
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
+                        )
 
-                                NavigationBarItem(
-                                    selected = selectedTab == 1,
-                                    onClick = { selectedTab = 1 },
-                                    icon = { DisplayTabIcon(color = LocalContentColor.current) },
-                                    label = { Text("虚拟屏") }
-                                )
+                        ActiveSubPage.LAN_CONFIG -> LanConfigScreen(
+                            snackbarHostState = snackbarHostState,
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
+                        )
 
-                                NavigationBarItem(
-                                    selected = selectedTab == 2,
-                                    onClick = { selectedTab = 2 },
-                                    icon = { Icon(Icons.Rounded.Settings, contentDescription = "设置") },
-                                    label = { Text("设置") }
-                                )
-                            }
-                        }
-                    }
-                ) { pad ->
-                    // Do NOT apply `pad` to subpages so they never inherit the collapsing bottomBar padding.
-                    // Foreground subpages are 100% opaque with EmphasizedDecelerate glide; base layer recedes with scrim.
-                    AnimatedContent(
-                        targetState = activeSubPage,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.surface),
-                        transitionSpec = {
-                            val pushing = targetState != ActiveSubPage.NONE
-                            if (pushing) GhostMotion.forwardPush() else GhostMotion.backwardPop()
-                        },
-                        label = "subpageTransition"
-                    ) { page ->
-                        when (page) {
-                            ActiveSubPage.CONNECT -> ConnectScreen(
-                                snackbarHostState = snackbarHostState,
-                                initialTab = connectInitialTab,
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
+                        ActiveSubPage.REMOTE_CONFIG -> RemoteConfigScreen(
+                            snackbarHostState = snackbarHostState,
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
+                        )
 
-                            ActiveSubPage.LAN_CONFIG -> LanConfigScreen(
-                                snackbarHostState = snackbarHostState,
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
+                        ActiveSubPage.PERMISSIONS -> PermissionsScreen(
+                            snackbarHostState = snackbarHostState,
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
+                        )
 
-                            ActiveSubPage.REMOTE_CONFIG -> RemoteConfigScreen(
-                                snackbarHostState = snackbarHostState,
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
+                        ActiveSubPage.CAPABILITIES -> CapabilitiesScreen(
+                            snackbarHostState = snackbarHostState,
+                            initialTab = capabilitiesInitialTab,
+                            onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
+                        )
 
-                            ActiveSubPage.PERMISSIONS -> PermissionsScreen(
-                                snackbarHostState = snackbarHostState,
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
+                        ActiveSubPage.APP_FUNCTIONS -> AppFunctionsScreen(
+                            snackbarHostState = snackbarHostState,
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
+                        )
 
-                            ActiveSubPage.CAPABILITIES -> CapabilitiesScreen(
-                                snackbarHostState = snackbarHostState,
-                                initialTab = capabilitiesInitialTab,
-                                onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
-
-                            ActiveSubPage.APP_FUNCTIONS -> AppFunctionsScreen(
-                                snackbarHostState = snackbarHostState,
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
-
-                            ActiveSubPage.NONE -> {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(pad)
-                                        .drawWithContent {
-                                            drawContent()
-                                            if (baseLayerScrimAlpha > 0.001f) {
-                                                drawRect(Color.Black.copy(alpha = baseLayerScrimAlpha))
-                                            }
+                        ActiveSubPage.NONE -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .drawWithContent {
+                                        drawContent()
+                                        if (baseLayerScrimAlpha > 0.001f) {
+                                            drawRect(Color.Black.copy(alpha = baseLayerScrimAlpha))
                                         }
-                                ) {
-                                    AnimatedContent(
-                                        targetState = selectedTab,
-                                        transitionSpec = { GhostMotion.fadeThrough() },
-                                        label = "tabSwitch"
-                                    ) { tab ->
-                                        when (tab) {
-                                            0 -> HomeScreen(
-                                                snackbarHostState = snackbarHostState,
-                                                onOpenConnect = { initial ->
-                                                    connectInitialTab = initial
-                                                    activeSubPage = ActiveSubPage.CONNECT
-                                                },
-                                                onOpenLanConfig = { activeSubPage = ActiveSubPage.LAN_CONFIG },
-                                                onOpenRemoteConfig = { activeSubPage = ActiveSubPage.REMOTE_CONFIG },
-                                                onOpenPermissions = { activeSubPage = ActiveSubPage.PERMISSIONS },
-                                                onOpenCapabilities = { initial ->
-                                                    capabilitiesInitialTab = initial
-                                                    activeSubPage = ActiveSubPage.CAPABILITIES
-                                                }
+                                    }
+                            ) {
+                                Scaffold(
+                                    containerColor = MaterialTheme.colorScheme.surface,
+                                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                                    bottomBar = {
+                                        NavigationBar {
+                                            NavigationBarItem(
+                                                selected = selectedTab == 0,
+                                                onClick = { selectedTab = 0 },
+                                                icon = { Icon(Icons.Rounded.Home, contentDescription = "主页") },
+                                                label = { Text("主页") }
                                             )
 
-                                            1 -> DisplayScreen(snackbarHostState = snackbarHostState)
-
-                                            else -> SettingsScreen(
-                                                snackbarHostState = snackbarHostState,
-                                                onOpenPermissions = { activeSubPage = ActiveSubPage.PERMISSIONS },
-                                                onOpenCapabilities = {
-                                                    capabilitiesInitialTab = 0
-                                                    activeSubPage = ActiveSubPage.CAPABILITIES
-                                                },
-                                                onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
-                                                onReopenOnboarding = { forceOnboarding = true }
+                                            NavigationBarItem(
+                                                selected = selectedTab == 1,
+                                                onClick = { selectedTab = 1 },
+                                                icon = { DisplayTabIcon(color = LocalContentColor.current) },
+                                                label = { Text("虚拟屏") }
                                             )
+
+                                            NavigationBarItem(
+                                                selected = selectedTab == 2,
+                                                onClick = { selectedTab = 2 },
+                                                icon = { Icon(Icons.Rounded.Settings, contentDescription = "设置") },
+                                                label = { Text("设置") }
+                                            )
+                                        }
+                                    }
+                                ) { pad ->
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(pad)
+                                    ) {
+                                        AnimatedContent(
+                                            targetState = selectedTab,
+                                            transitionSpec = { GhostMotion.fadeThrough() },
+                                            label = "tabSwitch"
+                                        ) { tab ->
+                                            when (tab) {
+                                                0 -> HomeScreen(
+                                                    snackbarHostState = snackbarHostState,
+                                                    onOpenConnect = { initial ->
+                                                        connectInitialTab = initial
+                                                        activeSubPage = ActiveSubPage.CONNECT
+                                                    },
+                                                    onOpenLanConfig = { activeSubPage = ActiveSubPage.LAN_CONFIG },
+                                                    onOpenRemoteConfig = { activeSubPage = ActiveSubPage.REMOTE_CONFIG },
+                                                    onOpenPermissions = { activeSubPage = ActiveSubPage.PERMISSIONS },
+                                                    onOpenCapabilities = { initial ->
+                                                        capabilitiesInitialTab = initial
+                                                        activeSubPage = ActiveSubPage.CAPABILITIES
+                                                    }
+                                                )
+
+                                                1 -> DisplayScreen(snackbarHostState = snackbarHostState)
+
+                                                else -> SettingsScreen(
+                                                    snackbarHostState = snackbarHostState,
+                                                    onOpenPermissions = { activeSubPage = ActiveSubPage.PERMISSIONS },
+                                                    onOpenCapabilities = {
+                                                        capabilitiesInitialTab = 0
+                                                        activeSubPage = ActiveSubPage.CAPABILITIES
+                                                    },
+                                                    onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
+                                                    onReopenOnboarding = { forceOnboarding = true }
+                                                )
+                                            }
                                         }
                                     }
                                 }

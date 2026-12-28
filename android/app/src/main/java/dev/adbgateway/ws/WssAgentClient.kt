@@ -45,10 +45,12 @@ class WssAgentClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .pingInterval(0, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .build()
+    val okHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .pingInterval(0, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     private val _state = MutableStateFlow(WssState.STOPPED)
     val state: StateFlow<WssState> = _state.asStateFlow()
