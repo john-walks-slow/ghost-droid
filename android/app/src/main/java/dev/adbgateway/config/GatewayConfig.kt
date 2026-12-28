@@ -19,6 +19,7 @@ data class GatewayConfig(
     @Deprecated("Replaced by capabilities matrix in v0.4.1; kept for legacy JSON deserialization")
     val guardrailPolicy: String = "off",
     val capabilities: CapabilityToggles = CapabilityToggles(),
+    val mcpServerEnabled: Boolean = true,
     val apiServerEnabled: Boolean = false,
     val apiCapabilities: CapabilityToggles = CapabilityToggles.allEnabled(),
     val activeChannel: String = CHANNEL_LAN, // "lan" | "remote"
@@ -145,6 +146,13 @@ class GatewayConfigStore(context: Context) {
         val updated = current.copy(
             apiCapabilities = if (enabled) CapabilityToggles.allEnabled() else CapabilityToggles.allDisabled()
         )
+        save(updated)
+        return updated
+    }
+
+    fun setMcpServerEnabled(enabled: Boolean): GatewayConfig {
+        val current = _config.value
+        val updated = current.copy(mcpServerEnabled = enabled)
         save(updated)
         return updated
     }

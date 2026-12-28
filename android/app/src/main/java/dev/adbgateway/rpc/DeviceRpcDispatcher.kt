@@ -62,6 +62,16 @@ class DeviceRpcDispatcher(
     ): JsonElement {
         val cfg = configStore.config.value
 
+        // Standalone MCP surface kill switch
+        if (surface == RpcSurface.MCP && !cfg.mcpServerEnabled) {
+            auditLog.add("MCP", "Blocked '$method': MCP server disabled", isError = true)
+            return buildJsonObject {
+                put("ok", false)
+                put("error", "MCP_DISABLED")
+                put("message", "MCP server is currently disabled in GhostDroid settings.")
+            }
+        }
+
         // Standalone REST API surface kill switch
         if (surface == RpcSurface.REST_API && !cfg.apiServerEnabled) {
             auditLog.add("API", "Blocked '$method': REST API server disabled", isError = true)

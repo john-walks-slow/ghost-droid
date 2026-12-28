@@ -10,8 +10,18 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -106,6 +116,8 @@ private fun GhostDroidRoot() {
     var selectedTab by remember { mutableIntStateOf(0) }
     var forceOnboarding by remember { mutableStateOf(false) }
     var activeSubPage by remember { mutableStateOf(ActiveSubPage.NONE) }
+    var connectInitialTab by remember { mutableIntStateOf(0) }
+    var capabilitiesInitialTab by remember { mutableIntStateOf(0) }
 
     val showOnboarding = forceOnboarding || !cfg.onboardingCompleted
 
@@ -132,7 +144,11 @@ private fun GhostDroidRoot() {
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 bottomBar = {
-                    if (activeSubPage == ActiveSubPage.NONE) {
+                    AnimatedVisibility(
+                        visible = activeSubPage == ActiveSubPage.NONE,
+                        enter = slideInVertically(tween(240, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(180)),
+                        exit = slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(140))
+                    ) {
                         NavigationBar {
                             NavigationBarItem(
                                 selected = selectedTab == 0,
@@ -163,63 +179,94 @@ private fun GhostDroidRoot() {
                         .fillMaxSize()
                         .padding(pad)
                 ) {
-                    when (activeSubPage) {
-                        ActiveSubPage.CONNECT -> ConnectScreen(
-                            snackbarHostState = snackbarHostState,
-                            onBack = { activeSubPage = ActiveSubPage.NONE }
-                        )
+                    // Material 3 Shared-Axis X transition for subpage push/pop
+                    AnimatedContent(
+                        targetState = activeSubPage,
+                        transitionSpec = {
+                            val pushing = targetState != ActiveSubPage.NONE
+                            if (pushing) {
+                                (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 5 } +
+                                    fadeIn(tween(220))) togetherWith
+                                    (slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { -it / 10 } +
+                                        fadeOut(tween(160)))
+                            } else {
+                                (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 10 } +
+                                    fadeIn(tween(200))) togetherWith
+                                    (slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { it / 5 } +
+                                        fadeOut(tween(160)))
+                            }
+                        },
+                        label = "subpageTransition"
+                    ) { page ->
+                        when (page) {
+                            ActiveSubPage.CONNECT -> ConnectScreen(
+                                snackbarHostState = snackbarHostState,
+                                initialTab = connectInitialTab,
+                                onBack = { activeSubPage = ActiveSubPage.NONE }
+                            )
 
-                        ActiveSubPage.LAN_CONFIG -> LanConfigScreen(
-                            snackbarHostState = snackbarHostState,
-                            onBack = { activeSubPage = ActiveSubPage.NONE }
-                        )
+                            ActiveSubPage.LAN_CONFIG -> LanConfigScreen(
+                                snackbarHostState = snackbarHostState,
+                                onBack = { activeSubPage = ActiveSubPage.NONE }
+                            )
 
-                        ActiveSubPage.REMOTE_CONFIG -> RemoteConfigScreen(
-                            snackbarHostState = snackbarHostState,
-                            onBack = { activeSubPage = ActiveSubPage.NONE }
-                        )
+                            ActiveSubPage.REMOTE_CONFIG -> RemoteConfigScreen(
+                                snackbarHostState = snackbarHostState,
+                                onBack = { activeSubPage = ActiveSubPage.NONE }
+                            )
 
-                        ActiveSubPage.PERMISSIONS -> PermissionsScreen(
-                            snackbarHostState = snackbarHostState,
-                            onBack = { activeSubPage = ActiveSubPage.NONE }
-                        )
+                            ActiveSubPage.PERMISSIONS -> PermissionsScreen(
+                                snackbarHostState = snackbarHostState,
+                                onBack = { activeSubPage = ActiveSubPage.NONE }
+                            )
 
-                        ActiveSubPage.CAPABILITIES -> CapabilitiesScreen(
-                            snackbarHostState = snackbarHostState,
-                            onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
-                            onBack = { activeSubPage = ActiveSubPage.NONE }
-                        )
+                            ActiveSubPage.CAPABILITIES -> CapabilitiesScreen(
+                                snackbarHostState = snackbarHostState,
+                                initialTab = capabilitiesInitialTab,
+                                onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
+                                onBack = { activeSubPage = ActiveSubPage.NONE }
+                            )
 
-                        ActiveSubPage.APP_FUNCTIONS -> AppFunctionsScreen(
-                            snackbarHostState = snackbarHostState,
-                            onBack = { activeSubPage = ActiveSubPage.NONE }
-                        )
+                            ActiveSubPage.APP_FUNCTIONS -> AppFunctionsScreen(
+                                snackbarHostState = snackbarHostState,
+                                onBack = { activeSubPage = ActiveSubPage.NONE }
+                            )
 
-                        ActiveSubPage.NONE -> {
-                            Crossfade(
-                                targetState = selectedTab,
-                                animationSpec = tween(180),
-                                label = "tabSwitch"
-                            ) { tab ->
-                                when (tab) {
-                                    0 -> HomeScreen(
-                                        snackbarHostState = snackbarHostState,
-                                        onOpenConnect = { activeSubPage = ActiveSubPage.CONNECT },
-                                        onOpenLanConfig = { activeSubPage = ActiveSubPage.LAN_CONFIG },
-                                        onOpenRemoteConfig = { activeSubPage = ActiveSubPage.REMOTE_CONFIG },
-                                        onOpenPermissions = { activeSubPage = ActiveSubPage.PERMISSIONS },
-                                        onOpenCapabilities = { activeSubPage = ActiveSubPage.CAPABILITIES }
-                                    )
+                            ActiveSubPage.NONE -> {
+                                Crossfade(
+                                    targetState = selectedTab,
+                                    animationSpec = tween(200),
+                                    label = "tabSwitch"
+                                ) { tab ->
+                                    when (tab) {
+                                        0 -> HomeScreen(
+                                            snackbarHostState = snackbarHostState,
+                                            onOpenConnect = { initial ->
+                                                connectInitialTab = initial
+                                                activeSubPage = ActiveSubPage.CONNECT
+                                            },
+                                            onOpenLanConfig = { activeSubPage = ActiveSubPage.LAN_CONFIG },
+                                            onOpenRemoteConfig = { activeSubPage = ActiveSubPage.REMOTE_CONFIG },
+                                            onOpenPermissions = { activeSubPage = ActiveSubPage.PERMISSIONS },
+                                            onOpenCapabilities = { initial ->
+                                                capabilitiesInitialTab = initial
+                                                activeSubPage = ActiveSubPage.CAPABILITIES
+                                            }
+                                        )
 
-                                    1 -> DisplayScreen(snackbarHostState = snackbarHostState)
+                                        1 -> DisplayScreen(snackbarHostState = snackbarHostState)
 
-                                    else -> SettingsScreen(
-                                        snackbarHostState = snackbarHostState,
-                                        onOpenPermissions = { activeSubPage = ActiveSubPage.PERMISSIONS },
-                                        onOpenCapabilities = { activeSubPage = ActiveSubPage.CAPABILITIES },
-                                        onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
-                                        onReopenOnboarding = { forceOnboarding = true }
-                                    )
+                                        else -> SettingsScreen(
+                                            snackbarHostState = snackbarHostState,
+                                            onOpenPermissions = { activeSubPage = ActiveSubPage.PERMISSIONS },
+                                            onOpenCapabilities = {
+                                                capabilitiesInitialTab = 0
+                                                activeSubPage = ActiveSubPage.CAPABILITIES
+                                            },
+                                            onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
+                                            onReopenOnboarding = { forceOnboarding = true }
+                                        )
+                                    }
                                 }
                             }
                         }

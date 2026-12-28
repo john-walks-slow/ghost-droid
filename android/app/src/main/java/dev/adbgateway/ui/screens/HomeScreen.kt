@@ -1,9 +1,25 @@
 package dev.adbgateway.ui.screens
 
+import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -53,6 +69,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -69,6 +86,7 @@ import dev.adbgateway.lan.LanState
 import dev.adbgateway.service.GatewayForegroundService
 import dev.adbgateway.shizuku.ShizukuState
 import dev.adbgateway.ui.theme.GhostVectors
+import dev.adbgateway.ui.theme.SettingsSectionHeader
 import dev.adbgateway.ui.theme.ghostOnRunningContainer
 import dev.adbgateway.ui.theme.ghostOnRunningGreen
 import dev.adbgateway.ui.theme.ghostOnWarningColor
@@ -92,11 +110,11 @@ private enum class RuntimeBadgeState {
 @Composable
 fun HomeScreen(
     snackbarHostState: SnackbarHostState,
-    onOpenConnect: () -> Unit,
+    onOpenConnect: (Int) -> Unit,
     onOpenLanConfig: () -> Unit,
     onOpenRemoteConfig: () -> Unit,
     onOpenPermissions: () -> Unit,
-    onOpenCapabilities: () -> Unit
+    onOpenCapabilities: (Int) -> Unit
 ) {
     val app = AdbGatewayApp.instance
     val ctx = LocalContext.current
@@ -147,18 +165,28 @@ fun HomeScreen(
     val transportReconnecting = running && if (isRemote) wssState == WssState.CONNECTING else lanStatus.state == LanState.STARTING
     val transportError = running && if (isRemote) wssState == WssState.ERROR else lanStatus.state == LanState.ERROR
 
-    // Top-right badge represents global runtime status; hidden when all permissions are granted and stopped.
     val badgeState = when {
         !shizukuReady || transportError -> RuntimeBadgeState.WARNING
         transportReconnecting -> RuntimeBadgeState.RECONNECTING
-        transportHealthy -> RuntimeBadgeState.RUNNING
-        running -> RuntimeBadgeState.RUNNING
+        transportHealthy || running -> RuntimeBadgeState.RUNNING
         !allPermsReady -> RuntimeBadgeState.WARNING
         else -> RuntimeBadgeState.HIDDEN
     }
 
     val totalCaps = CapabilityId.entries.size
-    val enabledCaps = cfg.capabilities.enabledCount()
+    val mcpEnabledCaps = cfg.capabilities.enabledCount()
+    val apiEnabledCaps = cfg.apiCapabilities.enabledCount()
+
+    val fabContainerColor by animateColorAsState(
+        targetValue = if (running) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primaryContainer,
+        animationSpec = tween(220),
+        label = "fabContainer"
+    )
+    val fabContentColor by animateColorAsState(
+        targetValue = if (running) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onPrimaryContainer,
+        animationSpec = tween(220),
+        label = "fabContent"
+    )
 
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -173,7 +201,16 @@ fun HomeScreen(
                     )
                 },
                 actions = {
-                    if (badgeState != RuntimeBadgeState.HIDDEN) {
+                    AnimatedVisibility(
+                        visible = badgeState != RuntimeBadgeState.HIDDEN,
+                        enter = scaleIn(
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMedium
+                            )
+                        ) + fadeIn(tween(180)),
+                        exit = scaleOut(tween(150)) + fadeOut(tween(150))
+                    ) {
                         val (bg, fg, icon) = when (badgeState) {
                             RuntimeBadgeState.RUNNING -> Triple(
                                 ghostRunningGreen(),
@@ -196,12 +233,15 @@ fun HomeScreen(
                                 Icons.Rounded.Check
                             )
                         }
+                        val animBg by animateColorAsState(bg, tween(220), label = "badgeBg")
+                        val animFg by animateColorAsState(fg, tween(220), label = "badgeFg")
+
                         Surface(
                             modifier = Modifier
                                 .padding(end = 16.dp)
                                 .size(36.dp),
                             shape = CircleShape,
-                            color = bg,
+                            color = animBg,
                             onClick = {
                                 when (badgeState) {
                                     RuntimeBadgeState.WARNING -> {
@@ -212,22 +252,28 @@ fun HomeScreen(
                                         }
                                     }
                                     RuntimeBadgeState.RECONNECTING -> {
-                                        scope.launch { snackbarHostState.showSnackbar("正在重连") }
+                                        Toast.makeText(ctx, "正在重连", Toast.LENGTH_SHORT).show()
                                     }
                                     RuntimeBadgeState.RUNNING -> {
-                                        scope.launch { snackbarHostState.showSnackbar("运行中") }
+                                        Toast.makeText(ctx, "运行中", Toast.LENGTH_SHORT).show()
                                     }
                                     RuntimeBadgeState.HIDDEN -> Unit
                                 }
                             }
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = null,
-                                    tint = fg,
-                                    modifier = Modifier.size(19.dp)
-                                )
+                                AnimatedContent(
+                                    targetState = icon,
+                                    transitionSpec = { (scaleIn(tween(180)) + fadeIn(tween(180))) togetherWith (scaleOut(tween(120)) + fadeOut(tween(120))) },
+                                    label = "badgeIcon"
+                                ) { targetIcon ->
+                                    Icon(
+                                        imageVector = targetIcon,
+                                        contentDescription = null,
+                                        tint = animFg,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -237,42 +283,55 @@ fun HomeScreen(
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
+                modifier = Modifier.animateContentSize(
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                ),
                 onClick = {
                     if (running) {
                         GatewayForegroundService.stop(ctx)
                     } else {
                         if (!shizukuReady) {
-                            scope.launch { snackbarHostState.showSnackbar("请先启动并授权 Shizuku") }
+                            Toast.makeText(ctx, "请先启动并授权 Shizuku", Toast.LENGTH_SHORT).show()
                             return@ExtendedFloatingActionButton
                         }
                         if (isRemote && !cfg.isRemoteConfigured()) {
-                            onOpenRemoteConfig()
+                            Toast.makeText(ctx, "请先配置远程中继", Toast.LENGTH_SHORT).show()
                             return@ExtendedFloatingActionButton
                         }
                         GatewayForegroundService.start(ctx)
                     }
                 },
-                containerColor = if (running) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.primaryContainer
-                },
-                contentColor = if (running) {
-                    MaterialTheme.colorScheme.onPrimary
-                } else {
-                    MaterialTheme.colorScheme.onPrimaryContainer
-                },
+                containerColor = fabContainerColor,
+                contentColor = fabContentColor,
                 icon = {
-                    Icon(
-                        imageVector = if (running) GhostVectors.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = null
-                    )
+                    AnimatedContent(
+                        targetState = running,
+                        transitionSpec = {
+                            (scaleIn(tween(180)) + fadeIn(tween(180))) togetherWith
+                                (scaleOut(tween(120)) + fadeOut(tween(120)))
+                        },
+                        label = "fabIcon"
+                    ) { isRunning ->
+                        Icon(
+                            imageVector = if (isRunning) GhostVectors.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = null
+                        )
+                    }
                 },
                 text = {
-                    Text(
-                        text = if (running) formatUptime(elapsedSec) else "启动",
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    AnimatedContent(
+                        targetState = if (running) formatUptime(elapsedSec) else "启动",
+                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(100)) },
+                        label = "fabText"
+                    ) { label ->
+                        Text(
+                            text = label,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             )
         }
@@ -283,10 +342,14 @@ fun HomeScreen(
                 .padding(pad)
                 .verticalScroll(rememberScrollState())
                 .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // 1. Shizuku Warning Card (unified warm amber warning tone for both NOT_RUNNING & PERMISSION_REQUIRED)
-            if (!shizukuReady) {
+            // 1. Shizuku Warning Card
+            AnimatedVisibility(
+                visible = !shizukuReady,
+                enter = expandVertically(tween(220)) + fadeIn(tween(200)),
+                exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
+            ) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(22.dp),
@@ -390,10 +453,14 @@ fun HomeScreen(
                 }
             }
 
-            // 2. Remaining missing permissions (single concise M3 card)
-            if (missingOptionalPerms.isNotEmpty()) {
-                val first = missingOptionalPerms.first().label
-                val title = if (missingOptionalPerms.size == 1) {
+            // 2. Remaining missing permissions card
+            AnimatedVisibility(
+                visible = missingOptionalPerms.isNotEmpty(),
+                enter = expandVertically(tween(220)) + fadeIn(tween(200)),
+                exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
+            ) {
+                val first = missingOptionalPerms.firstOrNull()?.label.orEmpty()
+                val title = if (missingOptionalPerms.size <= 1) {
                     "${first}未授权"
                 } else {
                     "${first}等 ${missingOptionalPerms.size} 项未授权"
@@ -441,7 +508,9 @@ fun HomeScreen(
                 }
             }
 
-            // 3. Single-Choice Channel Selector (LAN / Remote)
+            // 3. Connection Mode Section
+            SettingsSectionHeader("接入方式")
+
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 SegmentedButton(
                     selected = !isRemote,
@@ -495,243 +564,270 @@ fun HomeScreen(
                 }
             }
 
-            // 4. Active Channel Bento Hero Card (no switch toggle; Connect + Config icon or Config only)
+            // Connection Status & Config Hero Card (status + config only!)
             val channelTitle = if (isRemote) "远程中继" else "局域网"
-            val channelAddress = if (isRemote) {
+            val channelStatus = if (isRemote) {
                 when {
                     !cfg.isRemoteConfigured() -> "未配置"
+                    running && wssState == WssState.ONLINE ->
+                        "在线 · ${ClientSnippetBuilder.deriveRemoteHost(cfg.hubWsUrl)}"
                     running && wssState == WssState.CONNECTING -> "重连中"
                     running && wssState == WssState.ERROR -> "连接异常"
                     else -> ClientSnippetBuilder.deriveRemoteHost(cfg.hubWsUrl).ifBlank { cfg.hubWsUrl }
                 }
             } else {
-                val ip = lanStatus.ipAddress.ifBlank { "等待 Wi-Fi" }
-                if (lanStatus.ipAddress.isNotBlank()) "$ip:${cfg.lanPort}" else ip
+                val ip = lanStatus.ipAddress
+                when {
+                    running && lanStatus.state == LanState.RUNNING && ip.isNotBlank() -> "监听中 · $ip:${cfg.lanPort}"
+                    ip.isNotBlank() -> "$ip:${cfg.lanPort}"
+                    else -> "端口 ${cfg.lanPort}"
+                }
             }
 
+            val heroIconBg by animateColorAsState(
+                targetValue = when {
+                    transportHealthy -> ghostRunningContainer()
+                    channelConfigured -> MaterialTheme.colorScheme.primaryContainer
+                    else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                animationSpec = tween(220),
+                label = "heroIconBg"
+            )
+            val heroIconFg by animateColorAsState(
+                targetValue = when {
+                    transportHealthy -> ghostOnRunningContainer()
+                    channelConfigured -> MaterialTheme.colorScheme.onPrimaryContainer
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                animationSpec = tween(220),
+                label = "heroIconFg"
+            )
+
             Surface(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(),
                 shape = RoundedCornerShape(24.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    Surface(
+                        modifier = Modifier.size(42.dp),
+                        shape = CircleShape,
+                        color = heroIconBg
                     ) {
-                        Surface(
-                            modifier = Modifier.size(42.dp),
-                            shape = CircleShape,
-                            color = when {
-                                transportHealthy -> ghostRunningContainer()
-                                channelConfigured -> MaterialTheme.colorScheme.primaryContainer
-                                else -> MaterialTheme.colorScheme.surfaceContainerHigh
-                            }
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (isRemote) GhostVectors.Cloud else GhostVectors.Wifi,
-                                    contentDescription = null,
-                                    tint = when {
-                                        transportHealthy -> ghostOnRunningContainer()
-                                        channelConfigured -> MaterialTheme.colorScheme.onPrimaryContainer
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = channelTitle,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = channelAddress,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (isRemote) GhostVectors.Cloud else GhostVectors.Wifi,
+                                contentDescription = null,
+                                tint = heroIconFg,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (channelConfigured) {
-                            FilledTonalButton(
-                                modifier = Modifier.weight(1f),
-                                onClick = onOpenConnect
-                            ) {
-                                Icon(
-                                    imageVector = GhostVectors.Link,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("接入")
-                            }
-                            FilledTonalIconButton(
-                                onClick = { if (isRemote) onOpenRemoteConfig() else onOpenLanConfig() },
-                                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            ) {
-                                Icon(
-                                    imageVector = GhostVectors.Tune,
-                                    contentDescription = "配置",
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        } else {
-                            Button(
-                                modifier = Modifier.weight(1f),
-                                onClick = onOpenRemoteConfig
-                            ) {
-                                Icon(
-                                    imageVector = GhostVectors.Tune,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("配置")
-                            }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = channelTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = channelStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (channelConfigured) {
+                        FilledTonalButton(
+                            onClick = { if (isRemote) onOpenRemoteConfig() else onOpenLanConfig() },
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = GhostVectors.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("配置")
+                        }
+                    } else {
+                        Button(
+                            onClick = onOpenRemoteConfig,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Text("配置")
                         }
                     }
                 }
             }
 
-            // 5. Two-Column Bento Grid: REST API (with Switch) + Capabilities (navigates to Settings subpage)
+            // 4. Service Interfaces Bento Section (MCP + REST API side by side)
+            SettingsSectionHeader("服务接口")
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Left Bento: REST API
-                Surface(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(126.dp),
-                    shape = RoundedCornerShape(22.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Surface(
-                                modifier = Modifier.size(36.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (cfg.apiServerEnabled) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerHighest
-                                }
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = GhostVectors.Api,
-                                        contentDescription = null,
-                                        tint = if (cfg.apiServerEnabled) {
-                                            MaterialTheme.colorScheme.onPrimaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                            Switch(
-                                checked = cfg.apiServerEnabled,
-                                onCheckedChange = { enabled ->
-                                    app.configStore.setApiServerEnabled(enabled)
-                                }
-                            )
-                        }
-                        Column {
-                            Text(
-                                text = "REST API",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = if (cfg.apiServerEnabled) "已开启" else "已关闭",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                InterfaceBentoCard(
+                    modifier = Modifier.weight(1f),
+                    icon = GhostVectors.McpPlug,
+                    title = "MCP",
+                    enabled = cfg.mcpServerEnabled,
+                    capabilityCountText = "已开放 $mcpEnabledCaps / $totalCaps 项能力",
+                    onToggle = { enabled ->
+                        app.configStore.setMcpServerEnabled(enabled)
+                    },
+                    onOpenCapabilities = { onOpenCapabilities(0) },
+                    onOpenConnect = {
+                        if (!channelConfigured) {
+                            Toast.makeText(ctx, "请先配置远程中继", Toast.LENGTH_SHORT).show()
+                        } else {
+                            onOpenConnect(0)
                         }
                     }
-                }
+                )
 
-                // Right Bento: Capabilities -> navigates to Capabilities subpage
-                Surface(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(126.dp),
-                    shape = RoundedCornerShape(22.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    onClick = onOpenCapabilities
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Surface(
-                                modifier = Modifier.size(36.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.primaryContainer
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = GhostVectors.Extension,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        Column {
-                            Text(
-                                text = "能力",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "$enabledCaps / $totalCaps",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                InterfaceBentoCard(
+                    modifier = Modifier.weight(1f),
+                    icon = GhostVectors.Api,
+                    title = "REST API",
+                    enabled = cfg.apiServerEnabled,
+                    capabilityCountText = "已开放 $apiEnabledCaps / $totalCaps 项能力",
+                    onToggle = { enabled ->
+                        app.configStore.setApiServerEnabled(enabled)
+                    },
+                    onOpenCapabilities = { onOpenCapabilities(1) },
+                    onOpenConnect = {
+                        if (!channelConfigured) {
+                            Toast.makeText(ctx, "请先配置远程中继", Toast.LENGTH_SHORT).show()
+                        } else {
+                            onOpenConnect(1)
                         }
                     }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InterfaceBentoCard(
+    modifier: Modifier = Modifier,
+    icon: ImageVector,
+    title: String,
+    enabled: Boolean,
+    capabilityCountText: String,
+    onToggle: (Boolean) -> Unit,
+    onOpenCapabilities: () -> Unit,
+    onOpenConnect: () -> Unit
+) {
+    val iconBg by animateColorAsState(
+        targetValue = if (enabled) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHighest
+        },
+        animationSpec = tween(200),
+        label = "bentoIconBg"
+    )
+    val iconFg by animateColorAsState(
+        targetValue = if (enabled) {
+            MaterialTheme.colorScheme.onPrimaryContainer
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = tween(200),
+        label = "bentoIconFg"
+    )
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    modifier = Modifier.size(36.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = iconBg
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = iconFg,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = onToggle
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenCapabilities),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = capabilityCountText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+
+            FilledTonalButton(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onOpenConnect,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Text("接入")
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = GhostVectors.ArrowOutward,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp)
+                )
             }
         }
     }

@@ -59,6 +59,7 @@ import dev.adbgateway.config.CapabilityId
 import dev.adbgateway.shizuku.ShizukuState
 import dev.adbgateway.ui.theme.GhostGroupDivider
 import dev.adbgateway.ui.theme.SettingsGroupCard
+import dev.adbgateway.ui.theme.SettingsSectionHeader
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -154,10 +155,10 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .padding(pad)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Core subpages: Permissions & Capabilities
+            SettingsSectionHeader("权限与能力")
             SettingsGroupCard {
                 ListItem(
                     modifier = Modifier.clickable(onClick = onOpenPermissions),
@@ -174,8 +175,8 @@ fun SettingsScreen(
                 ListItem(
                     modifier = Modifier.clickable(onClick = onOpenCapabilities),
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    headlineContent = { Text("能力") },
-                    supportingContent = { Text("$enabledCaps / $totalCaps") },
+                    headlineContent = { Text("能力权限") },
+                    supportingContent = { Text("已开放 $enabledCaps / $totalCaps 项") },
                     trailingContent = {
                         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null)
                     }
@@ -191,7 +192,7 @@ fun SettingsScreen(
                 )
             }
 
-            // Device & Preferences
+            SettingsSectionHeader("设备与启动")
             SettingsGroupCard {
                 ListItem(
                     modifier = Modifier.clickable { showDeviceDialog = true },
@@ -238,7 +239,7 @@ fun SettingsScreen(
                 )
             }
 
-            // Logs & About
+            SettingsSectionHeader("日志与关于")
             SettingsGroupCard {
                 ListItem(
                     modifier = Modifier.clickable { expandLogs = !expandLogs },

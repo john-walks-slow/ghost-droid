@@ -541,4 +541,40 @@ object GhostVectors {
             }
         }.build()
     }
+
+    val ArrowOutward: ImageVector by lazy {
+        ImageVector.Builder("ArrowOutward", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(7f, 17f); lineTo(17f, 7f)
+                moveTo(9f, 7f); horizontalLineTo(17f); verticalLineTo(15f)
+            }
+        }.build()
+    }
+
+    val McpPlug: ImageVector by lazy {
+        ImageVector.Builder("McpPlug", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 22f); verticalLineTo(17f)
+                moveTo(9f, 8f); verticalLineTo(3f)
+                moveTo(15f, 8f); verticalLineTo(3f)
+                moveTo(7f, 8f); horizontalLineTo(17f)
+                verticalLineTo(12f)
+                curveTo(17f, 14.76f, 14.76f, 17f, 12f, 17f)
+                curveTo(9.24f, 17f, 7f, 14.76f, 7f, 12f)
+                close()
+            }
+        }.build()
+    }
 }

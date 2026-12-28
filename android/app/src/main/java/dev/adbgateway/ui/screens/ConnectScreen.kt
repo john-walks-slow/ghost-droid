@@ -65,6 +65,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun ConnectScreen(
     snackbarHostState: SnackbarHostState,
+    initialTab: Int = 0,
     onBack: () -> Unit
 ) {
     val app = AdbGatewayApp.instance
@@ -73,7 +74,7 @@ fun ConnectScreen(
     val cfg by app.configStore.config.collectAsState()
     val lanStatus by app.lanMcpServer.status.collectAsState()
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = MCP, 1 = REST API / Skill
+    var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
     var selectedClient by remember { mutableStateOf(McpClientKind.UNIVERSAL_JSON) }
 
     val isRemote = cfg.isRemoteMode()
@@ -140,6 +141,18 @@ fun ConnectScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 if (selectedTab == 0) {
+                    if (!cfg.mcpServerEnabled) {
+                        DisabledInterfaceBanner(
+                            title = "MCP 已关闭",
+                            subtitle = "开启后 AI 客户端才能连接",
+                            buttonLabel = "开启 MCP",
+                            onEnable = {
+                                app.configStore.setMcpServerEnabled(true)
+                                scope.launch { snackbarHostState.showSnackbar("已开启 MCP") }
+                            }
+                        )
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -175,67 +188,18 @@ fun ConnectScreen(
                         Text("复制配置")
                     }
                 } else {
-                    // Warning card when REST API is turned OFF
                     if (!cfg.apiServerEnabled) {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(22.dp),
-                            color = ghostWarningContainer()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    Surface(
-                                        modifier = Modifier.size(38.dp),
-                                        shape = CircleShape,
-                                        color = ghostWarningColor().copy(alpha = 0.14f)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Warning,
-                                                contentDescription = null,
-                                                tint = ghostWarningColor(),
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    }
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "REST API 已关闭",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = ghostOnWarningContainer()
-                                        )
-                                        Text(
-                                            text = "开启后 Skill 与 HTTP 客户端才能调用",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = ghostOnWarningContainer().copy(alpha = 0.8f)
-                                        )
-                                    }
-                                }
-                                Button(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = ghostWarningColor(),
-                                        contentColor = ghostOnWarningColor()
-                                    ),
-                                    onClick = {
-                                        app.configStore.setApiServerEnabled(true)
-                                        scope.launch { snackbarHostState.showSnackbar("已开启 REST API") }
-                                    }
-                                ) {
-                                    Text("开启 REST API")
-                                }
+                        DisabledInterfaceBanner(
+                            title = "REST API 已关闭",
+                            subtitle = "开启后 Skill 与 HTTP 客户端才能调用",
+                            buttonLabel = "开启 REST API",
+                            onEnable = {
+                                app.configStore.setApiServerEnabled(true)
+                                scope.launch { snackbarHostState.showSnackbar("已开启 REST API") }
                             }
-                        }
+                        )
                     }
 
-                    // Skill Download Card
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(22.dp),
@@ -313,7 +277,6 @@ fun ConnectScreen(
                         }
                     }
 
-                    // REST API Env & Curl Card
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(22.dp),
@@ -345,6 +308,68 @@ fun ConnectScreen(
                 }
 
                 Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun DisabledInterfaceBanner(
+    title: String,
+    subtitle: String,
+    buttonLabel: String,
+    onEnable: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = ghostWarningContainer()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    modifier = Modifier.size(38.dp),
+                    shape = CircleShape,
+                    color = ghostWarningColor().copy(alpha = 0.14f)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = null,
+                            tint = ghostWarningColor(),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ghostOnWarningContainer()
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ghostOnWarningContainer().copy(alpha = 0.8f)
+                    )
+                }
+            }
+            Button(
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ghostWarningColor(),
+                    contentColor = ghostOnWarningColor()
+                ),
+                onClick = onEnable
+            ) {
+                Text(buttonLabel)
             }
         }
     }

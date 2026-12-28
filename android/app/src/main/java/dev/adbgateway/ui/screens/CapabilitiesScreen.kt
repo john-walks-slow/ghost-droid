@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.config.CapabilityId
@@ -53,6 +54,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun CapabilitiesScreen(
     snackbarHostState: SnackbarHostState,
+    initialTab: Int = 0,
     onOpenAppFunctions: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -61,7 +63,7 @@ fun CapabilitiesScreen(
     val scope = rememberCoroutineScope()
     val cfg by app.configStore.config.collectAsState()
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = MCP, 1 = REST API
+    var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
     var pendingPermCap by remember { mutableStateOf<Pair<CapabilityId, Boolean>?>(null) }
 
     val permLauncher = rememberLauncherForActivityResult(
@@ -81,11 +83,24 @@ fun CapabilitiesScreen(
         }
     }
 
+    val isApiTab = selectedTab == 1
+    val enabledCount = if (isApiTab) cfg.apiCapabilities.enabledCount() else cfg.capabilities.enabledCount()
+    val totalCount = CapabilityId.entries.size
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
         topBar = {
             TopAppBar(
-                title = { Text("能力") },
+                title = {
+                    Column {
+                        Text("能力权限")
+                        Text(
+                            text = "已开放 $enabledCount / $totalCount 项",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
@@ -119,7 +134,6 @@ fun CapabilitiesScreen(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                val isApiTab = selectedTab == 1
                 val capabilities = CapabilityId.entries
 
                 SettingsGroupCard {
@@ -159,9 +173,13 @@ fun CapabilitiesScreen(
                                     }
                                 )
                             },
-                            supportingContent = if (!cap.isAvailableOnDevice()) {
-                                { Text("需要 Android 16") }
-                            } else null,
+                            supportingContent = {
+                                Text(
+                                    text = if (!cap.isAvailableOnDevice()) "需要 Android 16" else cap.subtitle,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             trailingContent = {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,

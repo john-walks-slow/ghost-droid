@@ -205,9 +205,9 @@ class LanMcpServer(
                             put("ok", true)
                             put("mode", "lan_direct")
                             put("device_name", cfg?.deviceName ?: "android")
-                            put("version", "0.7.0")
+                            put("version", "0.8.0")
                             put("api_enabled", cfg?.apiServerEnabled == true)
-                            put("mcp_enabled", cfg?.lanEnabled == true)
+                            put("mcp_enabled", cfg?.lanEnabled == true && cfg.mcpServerEnabled)
                         }.toString()
                         writeResponse(output, 200, "OK", "application/json; charset=utf-8", resp.toByteArray(Charsets.UTF_8), cors = true)
                     }
@@ -215,9 +215,9 @@ class LanMcpServer(
                         val resp = buildJsonObject {
                             put("ok", true)
                             put("service", "ghostdroid-lan")
-                            put("version", "0.7.0")
+                            put("version", "0.8.0")
                             put("api_enabled", cfg?.apiServerEnabled == true)
-                            put("mcp_enabled", cfg?.lanEnabled == true)
+                            put("mcp_enabled", cfg?.lanEnabled == true && cfg.mcpServerEnabled)
                         }.toString()
                         writeResponse(output, 200, "OK", "application/json; charset=utf-8", resp.toByteArray(Charsets.UTF_8), cors = true)
                     }
@@ -264,7 +264,7 @@ class LanMcpServer(
                         handleRestToolCall(output, toolName, bodyStr)
                     }
                     (method == "POST" || method == "GET" || method == "DELETE") && path == "/mcp" -> {
-                        if (cfg == null || !cfg.lanEnabled) {
+                        if (cfg == null || !cfg.lanEnabled || !cfg.mcpServerEnabled) {
                             val err = buildJsonObject { put("error", "LAN MCP endpoint is disabled") }.toString()
                             writeResponse(output, 503, "Service Unavailable", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
                             return
@@ -664,7 +664,7 @@ class LanMcpServer(
                     }
                     putJsonObject("serverInfo") {
                         put("name", "ghostdroid-lan")
-                        put("version", "0.7.0")
+                        put("version", "0.8.0")
                     }
                     put("instructions", MCP_INSTRUCTIONS)
                 }
