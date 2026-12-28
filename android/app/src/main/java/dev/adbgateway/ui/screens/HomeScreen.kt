@@ -668,67 +668,91 @@ fun HomeScreen(
                     } else {
                         Button(
                             onClick = onOpenRemoteConfig,
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                         ) {
+                            Icon(
+                                imageVector = GhostVectors.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
                             Text("配置")
                         }
                     }
                 }
             }
 
-            // 4. Service Interfaces Bento Section (Two full-width cards)
+            // 4. Service Interfaces Bento Section (Variant A: Compact 2-column cards with state-morphing Connect button)
             SettingsSectionHeader("服务接口")
 
-            InterfaceBentoCard(
-                icon = GhostVectors.McpPlug,
-                title = "MCP",
-                subtitle = if (cfg.mcpServerEnabled) "已开启" else "已关闭",
-                enabled = cfg.mcpServerEnabled,
-                connectEnabled = running,
-                capabilityCountText = "已开放 $mcpEnabledCaps / $totalCaps 项能力",
-                onToggle = { enabled ->
-                    app.configStore.setMcpServerEnabled(enabled)
-                },
-                onOpenCapabilities = { onOpenCapabilities(0) },
-                onOpenConnect = {
-                    if (!channelConfigured) {
-                        showNotice("请先配置远程中继")
-                    } else {
-                        onOpenConnect(0)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                InterfaceBentoCard(
+                    modifier = Modifier.weight(1f),
+                    icon = GhostVectors.McpPlug,
+                    title = "MCP",
+                    enabled = cfg.mcpServerEnabled,
+                    serviceRunning = running,
+                    capabilityCountText = "能力 $mcpEnabledCaps/$totalCaps",
+                    onToggle = { enabled ->
+                        app.configStore.setMcpServerEnabled(enabled)
+                    },
+                    onOpenCapabilities = { onOpenCapabilities(0) },
+                    onOpenConnect = {
+                        if (!channelConfigured) {
+                            showNotice("请先配置远程中继")
+                        } else {
+                            onOpenConnect(0)
+                        }
                     }
-                }
-            )
+                )
 
-            InterfaceBentoCard(
-                icon = GhostVectors.Api,
-                title = "REST API",
-                subtitle = if (cfg.apiServerEnabled) "已开启" else "已关闭",
-                enabled = cfg.apiServerEnabled,
-                connectEnabled = running,
-                capabilityCountText = "已开放 $apiEnabledCaps / $totalCaps 项能力",
-                onToggle = { enabled ->
-                    app.configStore.setApiServerEnabled(enabled)
-                },
-                onOpenCapabilities = { onOpenCapabilities(1) },
-                onOpenConnect = {
-                    if (!channelConfigured) {
-                        showNotice("请先配置远程中继")
-                    } else {
-                        onOpenConnect(1)
+                InterfaceBentoCard(
+                    modifier = Modifier.weight(1f),
+                    icon = GhostVectors.Api,
+                    title = "REST API",
+                    enabled = cfg.apiServerEnabled,
+                    serviceRunning = running,
+                    capabilityCountText = "能力 $apiEnabledCaps/$totalCaps",
+                    onToggle = { enabled ->
+                        app.configStore.setApiServerEnabled(enabled)
+                    },
+                    onOpenCapabilities = { onOpenCapabilities(1) },
+                    onOpenConnect = {
+                        if (!channelConfigured) {
+                            showNotice("请先配置远程中继")
+                        } else {
+                            onOpenConnect(1)
+                        }
                     }
-                }
-            )
+                )
+            }
+
+            AnimatedVisibility(
+                visible = !running,
+                enter = fadeIn(tween(180)) + expandVertically(tween(180)),
+                exit = fadeOut(tween(120)) + shrinkVertically(tween(160))
+            ) {
+                Text(
+                    text = "启动服务后自动展开接入入口",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                    modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun InterfaceBentoCard(
+    modifier: Modifier = Modifier,
     icon: ImageVector,
     title: String,
-    subtitle: String,
     enabled: Boolean,
-    connectEnabled: Boolean,
+    serviceRunning: Boolean,
     capabilityCountText: String,
     onToggle: (Boolean) -> Unit,
     onOpenCapabilities: () -> Unit,
@@ -754,24 +778,23 @@ private fun InterfaceBentoCard(
     )
 
     Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
+        modifier = modifier,
+        shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceContainer
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(14.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
-                    modifier = Modifier.size(40.dp),
-                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.size(36.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = iconBg
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -779,23 +802,9 @@ private fun InterfaceBentoCard(
                             imageVector = icon,
                             contentDescription = null,
                             tint = iconFg,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
                 Switch(
                     checked = enabled,
@@ -803,48 +812,75 @@ private fun InterfaceBentoCard(
                 )
             }
 
-            HorizontalDivider(
-                thickness = 0.75.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+            Spacer(Modifier.height(10.dp))
+
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .padding(top = 2.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onOpenCapabilities)
+                    .padding(vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onOpenCapabilities)
-                        .padding(horizontal = 4.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = capabilityCountText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
+                Text(
+                    text = capabilityCountText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
 
+            AnimatedVisibility(
+                visible = serviceRunning,
+                enter = expandVertically(
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                ) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(180)) + fadeOut(tween(120))
+            ) {
                 FilledTonalButton(
                     onClick = onOpenConnect,
-                    enabled = connectEnabled,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (enabled) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        contentColor = if (enabled) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                 ) {
                     Text("接入")
                     Spacer(Modifier.width(4.dp))
                     Icon(
                         imageVector = GhostVectors.ArrowOutward,
                         contentDescription = null,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                 }
             }

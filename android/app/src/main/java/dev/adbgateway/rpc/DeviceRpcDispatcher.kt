@@ -117,6 +117,14 @@ class DeviceRpcDispatcher(
 
         val policy = "off"
 
+        if (method !in setOf("observe", "act", "type", "key", "launch")) {
+            overlayManager.notifyAiAction(
+                displayId = -1,
+                summary = requiredCap?.displayName ?: method,
+                showFeedback = true
+            )
+        }
+
         return when (method) {
             "observe" -> {
                 val displayId = registry.resolveDisplayId(

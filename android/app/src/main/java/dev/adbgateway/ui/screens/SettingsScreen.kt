@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -13,11 +14,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -44,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -244,7 +249,7 @@ fun SettingsScreen(
                 ListItem(
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     headlineContent = { Text("操作时显示 Toast") },
-                    supportingContent = { Text("执行点击、输入等操作时在顶部弹出简短提示") },
+                    supportingContent = { Text("执行操作时在顶部弹出简短提示") },
                     trailingContent = {
                         Switch(
                             checked = cfg.actionFeedbackEnabled,
@@ -268,27 +273,28 @@ fun SettingsScreen(
 
             SettingsSectionHeader("日志与关于")
             SettingsGroupCard {
+                val logChevronRotation by animateFloatAsState(
+                    targetValue = if (expandLogs) 180f else 0f,
+                    label = "logChevronRotation"
+                )
                 ListItem(
                     modifier = Modifier.clickable { expandLogs = !expandLogs },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     headlineContent = { Text("运行日志") },
                     supportingContent = { Text("${logs.size} 条") },
                     trailingContent = {
-                        Row {
-                            if (expandLogs && logs.isNotEmpty()) {
-                                IconButton(onClick = { app.auditLog.clear() }) {
-                                    Icon(Icons.Rounded.Delete, contentDescription = "清空")
-                                }
-                            }
-                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null)
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = if (expandLogs) "收起" else "展开",
+                            modifier = Modifier.rotate(logChevronRotation)
+                        )
                     }
                 )
                 AnimatedVisibility(visible = expandLogs) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                            .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         if (logs.isEmpty()) {
@@ -298,6 +304,20 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                TextButton(onClick = { app.auditLog.clear() }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Delete,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("清空日志")
+                                }
+                            }
                             logs.take(40).forEach { entry ->
                                 Text(
                                     text = "${entry.timestamp} [${entry.tag}] ${entry.message}",
