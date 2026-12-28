@@ -193,6 +193,7 @@ fun SettingsScreen(
                     modifier = Modifier.clickable(onClick = onOpenAppFunctions),
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     headlineContent = { Text("AppFunctions") },
+                    supportingContent = { Text("发现并调试第三方应用原生能力") },
                     trailingContent = {
                         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null)
                     }

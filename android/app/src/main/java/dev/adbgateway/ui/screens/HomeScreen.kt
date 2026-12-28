@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
@@ -102,12 +103,7 @@ import dev.adbgateway.ws.WssState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class RuntimeBadgeState {
-    HIDDEN,
-    RUNNING,
-    RECONNECTING,
-    WARNING
-}
+private enum class RuntimeBadgeState { HIDDEN, CHECKING, WARNING, RECONNECTING, RUNNING }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -174,8 +170,12 @@ fun HomeScreen(
     val transportReconnecting = running && if (isRemote) wssState == WssState.CONNECTING else lanStatus.state == LanState.STARTING
     val transportError = running && if (isRemote) wssState == WssState.ERROR else lanStatus.state == LanState.ERROR
 
+    val shizukuChecking = shizukuState == ShizukuState.BINDING
+    val shizukuNeedsAction = shizukuState == ShizukuState.NOT_RUNNING || shizukuState == ShizukuState.PERMISSION_REQUIRED
+
     val badgeState = when {
-        !shizukuReady || transportError -> RuntimeBadgeState.WARNING
+        shizukuChecking -> RuntimeBadgeState.CHECKING
+        shizukuNeedsAction || transportError -> RuntimeBadgeState.WARNING
         transportReconnecting -> RuntimeBadgeState.RECONNECTING
         transportHealthy || running -> RuntimeBadgeState.RUNNING
         !allPermsReady -> RuntimeBadgeState.WARNING
@@ -221,27 +221,12 @@ fun HomeScreen(
                         ) + fadeIn(tween(180)),
                         exit = scaleOut(tween(150)) + fadeOut(tween(150))
                     ) {
-                        val (bg, fg, icon) = when (badgeState) {
-                            RuntimeBadgeState.RUNNING -> Triple(
-                                ghostRunningGreen(),
-                                ghostOnRunningGreen(),
-                                Icons.Rounded.Check
-                            )
-                            RuntimeBadgeState.RECONNECTING -> Triple(
-                                ghostWarningContainer(),
-                                ghostWarningColor(),
-                                Icons.Rounded.Refresh
-                            )
-                            RuntimeBadgeState.WARNING -> Triple(
-                                ghostWarningContainer(),
-                                ghostWarningColor(),
-                                Icons.Rounded.Warning
-                            )
-                            RuntimeBadgeState.HIDDEN -> Triple(
-                                MaterialTheme.colorScheme.surface,
-                                MaterialTheme.colorScheme.onSurface,
-                                Icons.Rounded.Check
-                            )
+                        val (bg, fg) = when (badgeState) {
+                            RuntimeBadgeState.RUNNING -> ghostRunningGreen() to ghostOnRunningGreen()
+                            RuntimeBadgeState.CHECKING -> MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.primary
+                            RuntimeBadgeState.RECONNECTING -> ghostWarningContainer() to ghostWarningColor()
+                            RuntimeBadgeState.WARNING -> ghostWarningContainer() to ghostWarningColor()
+                            RuntimeBadgeState.HIDDEN -> MaterialTheme.colorScheme.surface to MaterialTheme.colorScheme.onSurface
                         }
                         val animBg by animateColorAsState(bg, tween(220), label = "badgeBg")
                         val animFg by animateColorAsState(fg, tween(220), label = "badgeFg")
@@ -254,6 +239,9 @@ fun HomeScreen(
                             color = animBg,
                             onClick = {
                                 when (badgeState) {
+                                    RuntimeBadgeState.CHECKING -> {
+                                        showNotice("正在检测 Shizuku")
+                                    }
                                     RuntimeBadgeState.WARNING -> {
                                         if (transportError) {
                                             if (isRemote) onOpenRemoteConfig() else onOpenLanConfig()
@@ -273,16 +261,36 @@ fun HomeScreen(
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 AnimatedContent(
-                                    targetState = icon,
+                                    targetState = badgeState,
                                     transitionSpec = { (scaleIn(tween(180)) + fadeIn(tween(180))) togetherWith (scaleOut(tween(120)) + fadeOut(tween(120))) },
                                     label = "badgeIcon"
-                                ) { targetIcon ->
-                                    Icon(
-                                        imageVector = targetIcon,
-                                        contentDescription = null,
-                                        tint = animFg,
-                                        modifier = Modifier.size(19.dp)
-                                    )
+                                ) { target ->
+                                    when (target) {
+                                        RuntimeBadgeState.CHECKING,
+                                        RuntimeBadgeState.RECONNECTING -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.2.dp,
+                                                color = animFg
+                                            )
+                                        }
+                                        RuntimeBadgeState.RUNNING -> {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = animFg,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
+                                        else -> {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Warning,
+                                                contentDescription = null,
+                                                tint = animFg,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -297,6 +305,10 @@ fun HomeScreen(
                     if (running) {
                         GatewayForegroundService.stop(ctx)
                     } else {
+                        if (shizukuChecking) {
+                            showNotice("正在检测 Shizuku，请稍候")
+                            return@ExtendedFloatingActionButton
+                        }
                         if (!shizukuReady) {
                             showNotice("请先启动并授权 Shizuku")
                             return@ExtendedFloatingActionButton
@@ -351,9 +363,9 @@ fun HomeScreen(
                 .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // 1. Shizuku Warning Card
+            // 1. Shizuku Warning Card (hidden while BINDING / checking)
             AnimatedVisibility(
-                visible = !shizukuReady,
+                visible = shizukuNeedsAction,
                 enter = expandVertically(tween(220)) + fadeIn(tween(200)),
                 exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
             ) {
@@ -730,18 +742,7 @@ fun HomeScreen(
                 )
             }
 
-            AnimatedVisibility(
-                visible = !running,
-                enter = fadeIn(tween(180)) + expandVertically(tween(180)),
-                exit = fadeOut(tween(120)) + shrinkVertically(tween(160))
-            ) {
-                Text(
-                    text = "启动服务后自动展开接入入口",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
-                    modifier = Modifier.padding(start = 4.dp, top = 2.dp)
-                )
-            }
+
         }
     }
 }
