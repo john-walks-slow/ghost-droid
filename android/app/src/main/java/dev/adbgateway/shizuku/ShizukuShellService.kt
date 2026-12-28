@@ -257,6 +257,6 @@ class ShizukuShellService : IShellService.Stub {
 
     companion object {
         private const val SHELL_PKG = "com.android.shell"
-        private const val MAX_STREAM_BYTES = 2 * 1024 * 1024
+        private const val MAX_STREAM_BYTES = 196 * 1024
     }
 }

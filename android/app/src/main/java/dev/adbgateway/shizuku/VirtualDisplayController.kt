@@ -47,7 +47,9 @@ private class ActiveVirtualDisplay(
     val virtualDisplay: VirtualDisplay,
     val imageReader: ImageReader,
     val prevImePolicy: Int?,
-    @Volatile var isPreviewAttached: Boolean = false
+    @Volatile var isPreviewAttached: Boolean = false,
+    @Volatile var lastPngBytes: ByteArray? = null,
+    @Volatile var lastSecureSurface: Boolean = false
 )
 
 /**
@@ -279,11 +281,24 @@ class VirtualDisplayController(private val context: Context?) {
     fun captureToFile(displayId: Int, outPath: String): CaptureResult {
         val entry = active[displayId]
             ?: return CaptureResult(ok = false, error = "Virtual display $displayId not found")
-        val image = entry.imageReader.acquireLatestImage()
-            ?: return CaptureResult(
+        var image = entry.imageReader.acquireLatestImage()
+        if (image == null) {
+            runCatching { Thread.sleep(80L) }
+            image = entry.imageReader.acquireLatestImage()
+        }
+        if (image == null) {
+            val cached = entry.lastPngBytes
+            if (cached != null && cached.isNotEmpty()) {
+                val outFile = File(outPath)
+                outFile.parentFile?.mkdirs()
+                outFile.writeBytes(cached)
+                return CaptureResult(ok = true, path = outFile.absolutePath, secureSurface = entry.lastSecureSurface)
+            }
+            return CaptureResult(
                 ok = false,
                 error = "No frame rendered on virtual display $displayId yet; launch an app onto it first"
             )
+        }
         return try {
             val plane = image.planes[0]
             val buffer = plane.buffer
@@ -302,12 +317,15 @@ class VirtualDisplayController(private val context: Context?) {
                 Bitmap.createBitmap(rawBmp, 0, 0, image.width, image.height).also { rawBmp.recycle() }
             }
             val isBlack = isNearBlack(cropped)
+            val baos = java.io.ByteArrayOutputStream()
+            cropped.compress(Bitmap.CompressFormat.PNG, 100, baos)
+            cropped.recycle()
+            val pngBytes = baos.toByteArray()
+            entry.lastPngBytes = pngBytes
+            entry.lastSecureSurface = isBlack
             val outFile = File(outPath)
             outFile.parentFile?.mkdirs()
-            FileOutputStream(outFile).use { fos ->
-                cropped.compress(Bitmap.CompressFormat.PNG, 100, fos)
-            }
-            cropped.recycle()
+            outFile.writeBytes(pngBytes)
             CaptureResult(ok = true, path = outFile.absolutePath, secureSurface = isBlack)
         } catch (t: Throwable) {
             CaptureResult(ok = false, error = t.message ?: t.javaClass.simpleName)

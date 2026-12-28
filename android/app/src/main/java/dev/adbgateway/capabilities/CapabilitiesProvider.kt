@@ -109,6 +109,29 @@ class CapabilitiesProvider(
                 return buildJsonArray {
                     for (item in entries) add(item)
                 }
+            } else {
+                // Handle truncated JSON from large Android 16/17 AppFunctions dumps cleanly
+                val unescaped = trimmed.replace("\\/", "/").replace("\\\\#", "#").replace("\\#", "#")
+                val appFnPathRe = Regex("""apps-db/app_functions/([a-zA-Z0-9_.]+)/([a-zA-Z0-9_.$#]+)""")
+                val seen = HashSet<String>()
+                for (m in appFnPathRe.findAll(unescaped)) {
+                    val pkgName = m.groupValues[1].trim()
+                    val fnId = m.groupValues[2].trim()
+                    val key = "$pkgName#$fnId"
+                    if (pkgName.isNotEmpty() && fnId.isNotEmpty() && seen.add(key)) {
+                        entries.add(buildJsonObject {
+                            put("package_name", pkgName)
+                            put("function_id", fnId)
+                            put("description", "")
+                            put("schema_summary", "")
+                            put("is_builtin_demo", false)
+                        })
+                    }
+                }
+                // Never fall through JSON into legacy line parser
+                return buildJsonArray {
+                    for (item in entries) add(item)
+                }
             }
         }
         if (trimmed.isNotEmpty()) {
