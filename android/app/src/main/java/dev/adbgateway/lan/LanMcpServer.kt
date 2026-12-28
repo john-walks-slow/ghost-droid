@@ -3,6 +3,8 @@ package dev.adbgateway.lan
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import dev.adbgateway.capabilities.FileTransferHelper
+import dev.adbgateway.config.CapabilityId
 import dev.adbgateway.config.GatewayConfig
 import dev.adbgateway.log.AuditLogStore
 import dev.adbgateway.rpc.DeviceRpcDispatcher
@@ -30,11 +32,15 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -172,7 +178,9 @@ class LanMcpServer(
                 val parts = reqLine.split(" ")
                 if (parts.size < 2) return
                 val method = parts[0].uppercase(Locale.US)
-                val path = parts[1].substringBefore("?")
+                val rawTarget = parts[1]
+                val path = rawTarget.substringBefore("?")
+                val queryString = rawTarget.substringAfter("?", "")
 
                 val headers = mutableMapOf<String, String>()
                 while (true) {
@@ -186,13 +194,9 @@ class LanMcpServer(
                     }
                 }
 
-                val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 10 * 1024 * 1024) ?: 0
-                val bodyBytes = if (contentLength > 0) readExactBytes(input, contentLength) else ByteArray(0)
-                val bodyStr = String(bodyBytes, Charsets.UTF_8)
-
                 val cfg = activeConfig
                 when {
-                    method == "OPTIONS" && path == "/mcp" -> {
+                    method == "OPTIONS" && (path == "/mcp" || path == "/files") -> {
                         writeResponse(output, 204, "No Content", "text/plain", ByteArray(0), cors = true)
                     }
                     method == "GET" && path == "/health" -> {
@@ -200,28 +204,35 @@ class LanMcpServer(
                             put("ok", true)
                             put("mode", "lan_direct")
                             put("device_name", cfg?.deviceName ?: "android")
-                            put("version", "0.4.0")
+                            put("version", "0.6.1")
                         }.toString()
                         writeResponse(output, 200, "OK", "application/json; charset=utf-8", resp.toByteArray(Charsets.UTF_8), cors = true)
                     }
                     method == "POST" && path == "/mcp" -> {
-                        val expectedToken = cfg?.lanToken.orEmpty()
-                        val auth = headers["authorization"].orEmpty()
-                        val providedToken = if (auth.startsWith("Bearer ", ignoreCase = true)) {
-                            auth.substring(7).trim()
-                        } else {
-                            ""
-                        }
-                        if (expectedToken.isBlank() || !constantTimeEquals(providedToken, expectedToken)) {
-                            val err = buildJsonObject {
-                                put("ok", false)
-                                put("error", "UNAUTHORIZED")
-                                put("message", "Missing or invalid Bearer token")
-                            }.toString()
-                            writeResponse(output, 401, "Unauthorized", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+                        if (!isAuthorized(headers, cfg)) {
+                            writeUnauthorized(output)
                             return
                         }
+                        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 10 * 1024 * 1024) ?: 0
+                        val bodyBytes = if (contentLength > 0) readExactBytes(input, contentLength) else ByteArray(0)
+                        val bodyStr = String(bodyBytes, Charsets.UTF_8)
                         handleMcpJsonRpc(output, bodyStr)
+                    }
+                    method == "PUT" && path == "/files" -> {
+                        if (!isAuthorized(headers, cfg)) {
+                            writeUnauthorized(output)
+                            return
+                        }
+                        s.soTimeout = FILE_STREAM_TIMEOUT_MS
+                        handleFileUpload(input, output, headers, queryString, cfg)
+                    }
+                    method == "GET" && path == "/files" -> {
+                        if (!isAuthorized(headers, cfg)) {
+                            writeUnauthorized(output)
+                            return
+                        }
+                        s.soTimeout = FILE_STREAM_TIMEOUT_MS
+                        handleFileDownload(output, queryString, cfg)
                     }
                     else -> {
                         val err = buildJsonObject { put("error", "Not Found") }.toString()
@@ -230,6 +241,246 @@ class LanMcpServer(
                 }
             }
         }
+    }
+
+    private fun isAuthorized(headers: Map<String, String>, cfg: GatewayConfig?): Boolean {
+        val expectedToken = cfg?.lanToken.orEmpty()
+        val auth = headers["authorization"].orEmpty()
+        val providedToken = if (auth.startsWith("Bearer ", ignoreCase = true)) {
+            auth.substring(7).trim()
+        } else {
+            ""
+        }
+        return expectedToken.isNotBlank() && constantTimeEquals(providedToken, expectedToken)
+    }
+
+    private fun writeUnauthorized(output: java.io.OutputStream) {
+        val err = buildJsonObject {
+            put("ok", false)
+            put("error", "UNAUTHORIZED")
+            put("message", "Missing or invalid Bearer token")
+        }.toString()
+        writeResponse(output, 401, "Unauthorized", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+    }
+
+    private fun parseQueryParam(queryString: String, name: String): String? {
+        if (queryString.isBlank()) return null
+        for (pair in queryString.split("&")) {
+            val idx = pair.indexOf('=')
+            val key = if (idx >= 0) pair.substring(0, idx) else pair
+            if (key == name) {
+                val rawVal = if (idx >= 0) pair.substring(idx + 1) else ""
+                return runCatching { URLDecoder.decode(rawVal, "UTF-8") }.getOrNull()
+            }
+        }
+        return null
+    }
+
+    private fun handleFileUpload(
+        input: BufferedInputStream,
+        output: java.io.OutputStream,
+        headers: Map<String, String>,
+        queryString: String,
+        cfg: GatewayConfig?
+    ) {
+        if (cfg == null || !cfg.capabilities.isEnabled(CapabilityId.FILES)) {
+            val err = buildJsonObject {
+                put("ok", false)
+                put("error", "CAPABILITY_DISABLED")
+                put("capability", CapabilityId.FILES.name)
+                put("message", "Capability '${CapabilityId.FILES.displayName}' is currently disabled in GhostDroid settings.")
+            }.toString()
+            writeResponse(output, 403, "Forbidden", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+            return
+        }
+
+        val targetPath = parseQueryParam(queryString, "path")?.trim().orEmpty()
+        if (targetPath.isEmpty()) {
+            val err = buildJsonObject {
+                put("ok", false)
+                put("error", "MISSING_PATH")
+                put("message", "Missing 'path' query parameter.")
+            }.toString()
+            writeResponse(output, 400, "Bad Request", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+            return
+        }
+
+        val pathErr = FileTransferHelper.validatePath(targetPath, cfg.allowedFileRoots)
+        if (pathErr != null) {
+            auditLog.add("FILE", "LAN PUT blocked: $targetPath", isError = true)
+            writeResponse(output, 403, "Forbidden", "application/json; charset=utf-8", pathErr.toString().toByteArray(Charsets.UTF_8), cors = true)
+            return
+        }
+
+        val contentLength = headers["content-length"]?.toLongOrNull()
+        if (contentLength == null || contentLength < 0L) {
+            val err = buildJsonObject {
+                put("ok", false)
+                put("error", "LENGTH_REQUIRED")
+                put("message", "Valid Content-Length header is required for PUT /files.")
+            }.toString()
+            writeResponse(output, 411, "Length Required", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+            return
+        }
+
+        val destFile = File(FileTransferHelper.canonicalizePath(targetPath))
+        val parent = destFile.parentFile
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            val err = buildJsonObject {
+                put("ok", false)
+                put("error", "IO_ERROR")
+                put("message", "Failed to create parent directory: ${parent.path}")
+            }.toString()
+            writeResponse(output, 500, "Internal Server Error", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+            return
+        }
+
+        val tmpFile = File(parent ?: destFile.parentFile, ".gd_put_${System.currentTimeMillis()}_${destFile.name}")
+        var bytesWritten = 0L
+        try {
+            FileOutputStream(tmpFile).use { fos ->
+                val buf = ByteArray(FILE_STREAM_BUFFER_SIZE)
+                var remaining = contentLength
+                while (remaining > 0L) {
+                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                    val read = input.read(buf, 0, toRead)
+                    if (read <= 0) break
+                    fos.write(buf, 0, read)
+                    remaining -= read
+                    bytesWritten += read
+                }
+                fos.flush()
+            }
+
+            if (bytesWritten != contentLength) {
+                runCatching { tmpFile.delete() }
+                val err = buildJsonObject {
+                    put("ok", false)
+                    put("error", "INCOMPLETE_UPLOAD")
+                    put("message", "Expected $contentLength bytes, received $bytesWritten bytes.")
+                }.toString()
+                writeResponse(output, 400, "Bad Request", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+                return
+            }
+
+            if (!tmpFile.renameTo(destFile)) {
+                if (destFile.exists()) destFile.delete()
+                if (!tmpFile.renameTo(destFile)) {
+                    FileInputStream(tmpFile).use { inp ->
+                        FileOutputStream(destFile).use { out ->
+                            val buf = ByteArray(FILE_STREAM_BUFFER_SIZE)
+                            while (true) {
+                                val read = inp.read(buf)
+                                if (read == -1) break
+                                out.write(buf, 0, read)
+                            }
+                            out.flush()
+                        }
+                    }
+                    tmpFile.delete()
+                }
+            }
+
+            auditLog.add("FILE", "LAN PUT ${destFile.path} (${bytesWritten}B)")
+            val resp = buildJsonObject {
+                put("ok", true)
+                put("path", destFile.path)
+                put("bytes", bytesWritten)
+            }.toString()
+            writeResponse(output, 200, "OK", "application/json; charset=utf-8", resp.toByteArray(Charsets.UTF_8), cors = true)
+        } catch (t: Throwable) {
+            runCatching { tmpFile.delete() }
+            val msg = t.message ?: t.javaClass.simpleName
+            auditLog.add("FILE", "LAN PUT failed ${destFile.path}: $msg", isError = true)
+            val err = buildJsonObject {
+                put("ok", false)
+                put("error", "IO_ERROR")
+                put("message", msg)
+            }.toString()
+            writeResponse(output, 500, "Internal Server Error", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+        }
+    }
+
+    private fun handleFileDownload(
+        output: java.io.OutputStream,
+        queryString: String,
+        cfg: GatewayConfig?
+    ) {
+        if (cfg == null || !cfg.capabilities.isEnabled(CapabilityId.FILES)) {
+            val err = buildJsonObject {
+                put("ok", false)
+                put("error", "CAPABILITY_DISABLED")
+                put("capability", CapabilityId.FILES.name)
+                put("message", "Capability '${CapabilityId.FILES.displayName}' is currently disabled in GhostDroid settings.")
+            }.toString()
+            writeResponse(output, 403, "Forbidden", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+            return
+        }
+
+        val targetPath = parseQueryParam(queryString, "path")?.trim().orEmpty()
+        if (targetPath.isEmpty()) {
+            val err = buildJsonObject {
+                put("ok", false)
+                put("error", "MISSING_PATH")
+                put("message", "Missing 'path' query parameter.")
+            }.toString()
+            writeResponse(output, 400, "Bad Request", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+            return
+        }
+
+        val pathErr = FileTransferHelper.validatePath(targetPath, cfg.allowedFileRoots)
+        if (pathErr != null) {
+            auditLog.add("FILE", "LAN GET blocked: $targetPath", isError = true)
+            writeResponse(output, 403, "Forbidden", "application/json; charset=utf-8", pathErr.toString().toByteArray(Charsets.UTF_8), cors = true)
+            return
+        }
+
+        val srcFile = File(FileTransferHelper.canonicalizePath(targetPath))
+        if (!srcFile.exists() || !srcFile.isFile) {
+            val err = buildJsonObject {
+                put("ok", false)
+                put("error", "NOT_FOUND")
+                put("message", "File not found: ${srcFile.path}")
+            }.toString()
+            writeResponse(output, 404, "Not Found", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+            return
+        }
+
+        if (!srcFile.canRead()) {
+            val err = buildJsonObject {
+                put("ok", false)
+                put("error", "PERMISSION_DENIED")
+                put("message", "Cannot read file: ${srcFile.path}")
+            }.toString()
+            writeResponse(output, 403, "Forbidden", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+            return
+        }
+
+        val safeName = srcFile.name.replace("\"", "_").replace("\r", "").replace("\n", "")
+        val fileLen = srcFile.length()
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 200 OK\r\n")
+        sb.append("Content-Type: application/octet-stream\r\n")
+        sb.append("Content-Length: ").append(fileLen).append("\r\n")
+        sb.append("Content-Disposition: attachment; filename=\"").append(safeName).append("\"\r\n")
+        sb.append("Access-Control-Allow-Origin: *\r\n")
+        sb.append("Access-Control-Allow-Headers: Authorization, Content-Type, Accept\r\n")
+        sb.append("Access-Control-Allow-Methods: POST, GET, PUT, OPTIONS\r\n")
+        sb.append("Connection: close\r\n\r\n")
+        output.write(sb.toString().toByteArray(Charsets.US_ASCII))
+
+        var bytesSent = 0L
+        FileInputStream(srcFile).use { fis ->
+            val buf = ByteArray(FILE_STREAM_BUFFER_SIZE)
+            while (true) {
+                val read = fis.read(buf)
+                if (read == -1) break
+                output.write(buf, 0, read)
+                bytesSent += read
+            }
+        }
+        output.flush()
+        auditLog.add("FILE", "LAN GET ${srcFile.path} (${bytesSent}B)")
     }
 
     private suspend fun handleMcpJsonRpc(output: java.io.OutputStream, bodyStr: String) {
@@ -253,7 +504,7 @@ class LanMcpServer(
                     }
                     putJsonObject("serverInfo") {
                         put("name", "ghostdroid-lan")
-                        put("version", "0.5.1")
+                        put("version", "0.6.1")
                     }
                     put("instructions", MCP_INSTRUCTIONS)
                 }
@@ -408,7 +659,7 @@ class LanMcpServer(
         if (cors) {
             sb.append("Access-Control-Allow-Origin: *\r\n")
             sb.append("Access-Control-Allow-Headers: Authorization, Content-Type, Accept\r\n")
-            sb.append("Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n")
+            sb.append("Access-Control-Allow-Methods: POST, GET, PUT, OPTIONS\r\n")
         }
         sb.append("Connection: close\r\n\r\n")
         output.write(sb.toString().toByteArray(Charsets.US_ASCII))
@@ -502,7 +753,9 @@ class LanMcpServer(
 
     companion object {
         private const val SERVICE_TYPE = "_ghostdroid._tcp."
+        private const val FILE_STREAM_BUFFER_SIZE = 64 * 1024
+        private const val FILE_STREAM_TIMEOUT_MS = 10 * 60 * 1000
         const val MCP_INSTRUCTIONS =
-            "GhostDroid controls a real Android device via Shizuku (UID 2000). Follow a 3-tier strategy: (1) On Android 16+, check app_functions_list first and prefer app_functions_call for direct semantic actions; (2) Otherwise use off-screen virtual display by default (display='virtual') with observe + act/type/key/launch so the user's main screen stays undisturbed, even while locked; (3) Switch to display='main' only when observe reports secureSurface=true or the user explicitly asks. Error recovery: if a tool returns CAPABILITY_DISABLED, do not bypass via shell—tell the user which capability toggle to enable in GhostDroid Settings; if HUMAN_TAKEOVER_ACTIVE is returned, pause mutating actions until the user hands control back."
+            "GhostDroid controls a real Android device via Shizuku (UID 2000). Follow a 3-tier strategy: (1) On Android 16+, check app_functions_list first and prefer app_functions_call for direct semantic actions; (2) Otherwise use off-screen virtual display by default (display='virtual') with observe + act/type/key/launch so the user's main screen stays undisturbed, even while locked; (3) Switch to display='main' only when observe reports secureSurface=true or the user explicitly asks. File transfer (ZERO-BASE64): NEVER send file bytes through MCP JSON! On LAN Direct, stream binaries directly via HTTP: push with `curl -T <local> -H \"Authorization: Bearer <token>\" \"http://<ip>:<port>/files?path=/sdcard/Download/...\"` and pull with `curl -H \"Authorization: Bearer <token>\" \"http://<ip>:<port>/files?path=...\" -o <local>`. On Remote Hub, upload to Hub `/blob` first and call `file_transfer(action=\"download\", url=..., path=...)` (or `file_transfer(action=\"upload\", url=..., path=...)` to send a device file to Hub `/blob`); also supports `list`, `stat`, `delete`. Messaging: use the unified `sms(action=\"list\"|\"wait\"|\"send\")` tool. Error recovery: if a tool returns CAPABILITY_DISABLED, do not bypass via shell—tell the user which capability toggle to enable in GhostDroid Settings; if HUMAN_TAKEOVER_ACTIVE is returned, pause mutating actions until the user hands control back."
     }
 }
