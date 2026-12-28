@@ -191,20 +191,20 @@ private fun GhostDroidRoot() {
                                 ContentTransform(
                                     targetContentEnter = slideInHorizontally(
                                         animationSpec = tween(260, easing = FastOutSlowInEasing)
-                                    ) { it / 3 } + fadeIn(tween(180)),
+                                    ) { it },
                                     initialContentExit = slideOutHorizontally(
                                         animationSpec = tween(260, easing = FastOutSlowInEasing)
-                                    ) { -it / 10 },
+                                    ) { -it / 4 },
                                     targetContentZIndex = 1f
                                 )
                             } else {
                                 ContentTransform(
                                     targetContentEnter = slideInHorizontally(
                                         animationSpec = tween(240, easing = FastOutSlowInEasing)
-                                    ) { -it / 10 },
+                                    ) { -it / 4 },
                                     initialContentExit = slideOutHorizontally(
                                         animationSpec = tween(240, easing = FastOutSlowInEasing)
-                                    ) { it / 3 } + fadeOut(tween(180)),
+                                    ) { it },
                                     targetContentZIndex = -1f
                                 )
                             }

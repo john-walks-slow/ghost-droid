@@ -162,9 +162,9 @@ fun CapabilitiesScreen(
                         val missingText = if (showMissingWarning) {
                             val first = missingPerms.first()
                             when {
-                                first == PermissionId.SHIZUKU && shizukuState == ShizukuState.NOT_RUNNING -> "Shizuku 未运行"
-                                first == PermissionId.SHIZUKU && shizukuState == ShizukuState.PERMISSION_REQUIRED -> "Shizuku 未授权"
-                                else -> "缺少 ${missingPerms.joinToString("、") { it.label }}"
+                                first == PermissionId.SHIZUKU && shizukuState == ShizukuState.NOT_RUNNING -> "Shizuku 未运行，前往授权"
+                                first == PermissionId.SHIZUKU && shizukuState == ShizukuState.PERMISSION_REQUIRED -> "Shizuku 未授权，前往授权"
+                                else -> "缺少 ${missingPerms.joinToString("、") { it.label }}，前往授权"
                             }
                         } else {
                             null
@@ -182,7 +182,7 @@ fun CapabilitiesScreen(
                                     )
                                 }
                             }
-                            cap == CapabilityId.APP_FUNCTIONS && !isApiTab -> onOpenAppFunctions
+                            cap == CapabilityId.APP_FUNCTIONS -> onOpenAppFunctions
                             else -> null
                         }
 
@@ -233,7 +233,7 @@ fun CapabilitiesScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    if (cap == CapabilityId.APP_FUNCTIONS && !isApiTab) {
+                                    if (cap == CapabilityId.APP_FUNCTIONS) {
                                         TextButton(onClick = onOpenAppFunctions) {
                                             Text("调试")
                                         }
@@ -250,10 +250,13 @@ fun CapabilitiesScreen(
                                                 app.configStore.setCapability(cap, wantOn)
                                             }
                                             if (wantOn && missingPerms.isNotEmpty()) {
-                                                val firstMissing = missingPerms.first()
-                                                if (firstMissing.androidPermissions.isNotEmpty()) {
-                                                    permLauncher.launch(firstMissing.androidPermissions.toTypedArray())
-                                                }
+                                                PermissionChecker.openPermissionGrant(
+                                                    context = ctx,
+                                                    permission = missingPerms.first(),
+                                                    shizukuState = shizukuState,
+                                                    onRequestShizuku = { app.shizukuManager.requestPermission() },
+                                                    onRequestRuntime = { permLauncher.launch(it) }
+                                                )
                                             }
                                         }
                                     )
