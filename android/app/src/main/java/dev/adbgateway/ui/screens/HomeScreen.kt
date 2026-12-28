@@ -89,6 +89,7 @@ import dev.adbgateway.config.GatewayConfig
 import dev.adbgateway.lan.LanState
 import dev.adbgateway.service.GatewayForegroundService
 import dev.adbgateway.shizuku.ShizukuState
+import dev.adbgateway.ui.theme.GhostMotion
 import dev.adbgateway.ui.theme.GhostVectors
 import dev.adbgateway.ui.theme.SettingsSectionHeader
 import dev.adbgateway.ui.theme.ghostOnRunningContainer
@@ -187,12 +188,12 @@ fun HomeScreen(
 
     val fabContainerColor by animateColorAsState(
         targetValue = if (running) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primaryContainer,
-        animationSpec = tween(220),
+        animationSpec = GhostMotion.defaultEffects(),
         label = "fabContainer"
     )
     val fabContentColor by animateColorAsState(
         targetValue = if (running) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onPrimaryContainer,
-        animationSpec = tween(220),
+        animationSpec = GhostMotion.defaultEffects(),
         label = "fabContent"
     )
 
@@ -213,12 +214,13 @@ fun HomeScreen(
                     AnimatedVisibility(
                         visible = badgeState != RuntimeBadgeState.HIDDEN,
                         enter = scaleIn(
-                            animationSpec = spring(
-                                dampingRatio = Spring.DampingRatioMediumBouncy,
-                                stiffness = Spring.StiffnessMedium
-                            )
-                        ) + fadeIn(tween(180)),
-                        exit = scaleOut(tween(150)) + fadeOut(tween(150))
+                            initialScale = 0.8f,
+                            animationSpec = GhostMotion.fastSpatial()
+                        ) + fadeIn(animationSpec = GhostMotion.fastEffects()),
+                        exit = scaleOut(
+                            targetScale = 0.8f,
+                            animationSpec = GhostMotion.fastSpatial()
+                        ) + fadeOut(animationSpec = GhostMotion.fastEffects())
                     ) {
                         val (bg, fg) = when (badgeState) {
                             RuntimeBadgeState.RUNNING -> ghostRunningGreen() to ghostOnRunningGreen()
@@ -227,8 +229,8 @@ fun HomeScreen(
                             RuntimeBadgeState.WARNING -> ghostWarningContainer() to ghostWarningColor()
                             RuntimeBadgeState.HIDDEN -> MaterialTheme.colorScheme.surface to MaterialTheme.colorScheme.onSurface
                         }
-                        val animBg by animateColorAsState(bg, tween(220), label = "badgeBg")
-                        val animFg by animateColorAsState(fg, tween(220), label = "badgeFg")
+                        val animBg by animateColorAsState(bg, GhostMotion.defaultEffects(), label = "badgeBg")
+                        val animFg by animateColorAsState(fg, GhostMotion.defaultEffects(), label = "badgeFg")
 
                         Surface(
                             modifier = Modifier
@@ -261,7 +263,7 @@ fun HomeScreen(
                             Box(contentAlignment = Alignment.Center) {
                                 AnimatedContent(
                                     targetState = badgeState,
-                                    transitionSpec = { (scaleIn(tween(180)) + fadeIn(tween(180))) togetherWith (scaleOut(tween(120)) + fadeOut(tween(120))) },
+                                    transitionSpec = { GhostMotion.iconSwap() },
                                     label = "badgeIcon"
                                 ) { target ->
                                     when (target) {
@@ -317,10 +319,7 @@ fun HomeScreen(
                 icon = {
                     AnimatedContent(
                         targetState = running,
-                        transitionSpec = {
-                            (scaleIn(tween(180)) + fadeIn(tween(180))) togetherWith
-                                (scaleOut(tween(120)) + fadeOut(tween(120)))
-                        },
+                        transitionSpec = { GhostMotion.iconSwap() },
                         label = "fabIcon"
                     ) { isRunning ->
                         Icon(
@@ -332,7 +331,7 @@ fun HomeScreen(
                 text = {
                     AnimatedContent(
                         targetState = running,
-                        transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(100)) },
+                        transitionSpec = { GhostMotion.labelSwap() },
                         label = "fabText"
                     ) { isRunning ->
                         Text(
@@ -358,8 +357,8 @@ fun HomeScreen(
             // 1. Shizuku Warning Card (hidden while BINDING / checking)
             AnimatedVisibility(
                 visible = shizukuNeedsAction,
-                enter = expandVertically(tween(220)) + fadeIn(tween(200)),
-                exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
+                enter = GhostMotion.expandEnter(),
+                exit = GhostMotion.collapseExit()
             ) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -467,8 +466,8 @@ fun HomeScreen(
             // 2. Remaining missing permissions card
             AnimatedVisibility(
                 visible = missingOptionalPerms.isNotEmpty(),
-                enter = expandVertically(tween(220)) + fadeIn(tween(200)),
-                exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
+                enter = GhostMotion.expandEnter(),
+                exit = GhostMotion.collapseExit()
             ) {
                 val first = missingOptionalPerms.firstOrNull()?.label.orEmpty()
                 val title = if (missingOptionalPerms.size <= 1) {
@@ -602,7 +601,7 @@ fun HomeScreen(
                     channelConfigured -> MaterialTheme.colorScheme.primaryContainer
                     else -> MaterialTheme.colorScheme.surfaceContainerHigh
                 },
-                animationSpec = tween(220),
+                animationSpec = GhostMotion.defaultEffects(),
                 label = "heroIconBg"
             )
             val heroIconFg by animateColorAsState(
@@ -611,14 +610,14 @@ fun HomeScreen(
                     channelConfigured -> MaterialTheme.colorScheme.onPrimaryContainer
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
-                animationSpec = tween(220),
+                animationSpec = GhostMotion.defaultEffects(),
                 label = "heroIconFg"
             )
 
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize(),
+                    .animateContentSize(animationSpec = GhostMotion.defaultSpatial()),
                 shape = RoundedCornerShape(24.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer
             ) {
@@ -758,7 +757,7 @@ private fun InterfaceBentoCard(
         } else {
             MaterialTheme.colorScheme.surfaceContainerHighest
         },
-        animationSpec = tween(200),
+        animationSpec = GhostMotion.defaultEffects(),
         label = "bentoIconBg"
     )
     val iconFg by animateColorAsState(
@@ -767,7 +766,7 @@ private fun InterfaceBentoCard(
         } else {
             MaterialTheme.colorScheme.onSurfaceVariant
         },
-        animationSpec = tween(200),
+        animationSpec = GhostMotion.defaultEffects(),
         label = "bentoIconFg"
     )
 
@@ -842,13 +841,8 @@ private fun InterfaceBentoCard(
 
             AnimatedVisibility(
                 visible = serviceRunning,
-                enter = expandVertically(
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMedium
-                    )
-                ) + fadeIn(tween(180)),
-                exit = shrinkVertically(tween(180)) + fadeOut(tween(120))
+                enter = GhostMotion.expandEnter(),
+                exit = GhostMotion.collapseExit()
             ) {
                 FilledTonalButton(
                     onClick = onOpenConnect,

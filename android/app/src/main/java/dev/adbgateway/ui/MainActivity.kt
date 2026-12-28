@@ -12,16 +12,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.ContentTransform
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -46,6 +38,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.ui.onboarding.OnboardingScreen
 import dev.adbgateway.ui.screens.AppFunctionsScreen
@@ -58,6 +52,7 @@ import dev.adbgateway.ui.screens.PermissionsScreen
 import dev.adbgateway.ui.screens.RemoteConfigScreen
 import dev.adbgateway.ui.screens.SettingsScreen
 import dev.adbgateway.ui.theme.DisplayTabIcon
+import dev.adbgateway.ui.theme.GhostMotion
 import dev.adbgateway.ui.theme.GhostTheme
 
 private enum class ActiveSubPage {
@@ -121,6 +116,20 @@ private fun GhostDroidRoot() {
 
     val showOnboarding = forceOnboarding || !cfg.onboardingCompleted
 
+    // Depth scrim over receding base layer during subpage push/pop (Android 15 / Pixel native feel)
+    val baseLayerScrimAlpha by animateFloatAsState(
+        targetValue = if (activeSubPage != ActiveSubPage.NONE) 0.14f else 0f,
+        animationSpec = tween(
+            durationMillis = if (activeSubPage != ActiveSubPage.NONE) 380 else 340,
+            easing = if (activeSubPage != ActiveSubPage.NONE) {
+                GhostMotion.EmphasizedDecelerate
+            } else {
+                GhostMotion.Emphasized
+            }
+        ),
+        label = "baseLayerScrim"
+    )
+
     BackHandler(enabled = !showOnboarding && activeSubPage != ActiveSubPage.NONE) {
         activeSubPage = ActiveSubPage.NONE
     }
@@ -130,9 +139,9 @@ private fun GhostDroidRoot() {
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface)
     ) {
-        Crossfade(
+        AnimatedContent(
             targetState = showOnboarding,
-            animationSpec = tween(240),
+            transitionSpec = { GhostMotion.fadeThrough() },
             label = "rootSwitch"
         ) { onboarding ->
             if (onboarding) {
@@ -150,8 +159,8 @@ private fun GhostDroidRoot() {
                     bottomBar = {
                         AnimatedVisibility(
                             visible = activeSubPage == ActiveSubPage.NONE,
-                            enter = slideInVertically(tween(240, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(180)),
-                            exit = slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(140))
+                            enter = GhostMotion.bottomBarEnter(),
+                            exit = GhostMotion.bottomBarExit()
                         ) {
                             NavigationBar {
                                 NavigationBarItem(
@@ -179,7 +188,7 @@ private fun GhostDroidRoot() {
                     }
                 ) { pad ->
                     // Do NOT apply `pad` to subpages so they never inherit the collapsing bottomBar padding.
-                    // Solid `surface` backdrop + opaque bottom layer prevents any dark flash during transition.
+                    // Foreground subpages are 100% opaque with EmphasizedDecelerate glide; base layer recedes with scrim.
                     AnimatedContent(
                         targetState = activeSubPage,
                         modifier = Modifier
@@ -187,27 +196,7 @@ private fun GhostDroidRoot() {
                             .background(MaterialTheme.colorScheme.surface),
                         transitionSpec = {
                             val pushing = targetState != ActiveSubPage.NONE
-                            if (pushing) {
-                                ContentTransform(
-                                    targetContentEnter = slideInHorizontally(
-                                        animationSpec = tween(260, easing = FastOutSlowInEasing)
-                                    ) { it },
-                                    initialContentExit = slideOutHorizontally(
-                                        animationSpec = tween(260, easing = FastOutSlowInEasing)
-                                    ) { -it / 4 },
-                                    targetContentZIndex = 1f
-                                )
-                            } else {
-                                ContentTransform(
-                                    targetContentEnter = slideInHorizontally(
-                                        animationSpec = tween(240, easing = FastOutSlowInEasing)
-                                    ) { -it / 4 },
-                                    initialContentExit = slideOutHorizontally(
-                                        animationSpec = tween(240, easing = FastOutSlowInEasing)
-                                    ) { it },
-                                    targetContentZIndex = -1f
-                                )
-                            }
+                            if (pushing) GhostMotion.forwardPush() else GhostMotion.backwardPop()
                         },
                         label = "subpageTransition"
                     ) { page ->
@@ -250,10 +239,16 @@ private fun GhostDroidRoot() {
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .padding(pad)
+                                        .drawWithContent {
+                                            drawContent()
+                                            if (baseLayerScrimAlpha > 0.001f) {
+                                                drawRect(Color.Black.copy(alpha = baseLayerScrimAlpha))
+                                            }
+                                        }
                                 ) {
-                                    Crossfade(
+                                    AnimatedContent(
                                         targetState = selectedTab,
-                                        animationSpec = tween(200),
+                                        transitionSpec = { GhostMotion.fadeThrough() },
                                         label = "tabSwitch"
                                     ) { tab ->
                                         when (tab) {

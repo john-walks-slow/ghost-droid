@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
+import dev.adbgateway.ui.theme.GhostMotion
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -275,6 +276,7 @@ fun SettingsScreen(
             SettingsGroupCard {
                 val logChevronRotation by animateFloatAsState(
                     targetValue = if (expandLogs) 180f else 0f,
+                    animationSpec = GhostMotion.fastSpatial(),
                     label = "logChevronRotation"
                 )
                 ListItem(
@@ -290,7 +292,7 @@ fun SettingsScreen(
                         )
                     }
                 )
-                AnimatedVisibility(visible = expandLogs) {
+                AnimatedVisibility(visible = expandLogs, enter = GhostMotion.expandEnter(), exit = GhostMotion.collapseExit()) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()

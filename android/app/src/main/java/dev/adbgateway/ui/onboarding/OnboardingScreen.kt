@@ -56,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -65,6 +66,7 @@ import dev.adbgateway.shizuku.ShizukuState
 import dev.adbgateway.ui.screens.PermissionChecker
 import dev.adbgateway.ui.theme.GhostGroupDivider
 import dev.adbgateway.ui.theme.GhostMark
+import dev.adbgateway.ui.theme.GhostMotion
 import dev.adbgateway.ui.theme.GhostShapes
 import dev.adbgateway.ui.theme.SettingsGroupCard
 
@@ -112,8 +114,10 @@ fun OnboardingScreen(
 
     val progress by animateFloatAsState(
         targetValue = (step + 1) / 2f,
+        animationSpec = GhostMotion.defaultSpatial(),
         label = "onboardingProgress"
     )
+    val sharedAxisDistancePx = with(LocalDensity.current) { 30.dp.roundToPx() }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
@@ -207,13 +211,10 @@ fun OnboardingScreen(
                     .weight(1f)
                     .fillMaxWidth(),
                 transitionSpec = {
-                    if (targetState > initialState) {
-                        (slideInHorizontally { it / 4 } + fadeIn()) togetherWith
-                            (slideOutHorizontally { -it / 4 } + fadeOut())
-                    } else {
-                        (slideInHorizontally { -it / 4 } + fadeIn()) togetherWith
-                            (slideOutHorizontally { it / 4 } + fadeOut())
-                    }
+                    GhostMotion.sharedAxisX(
+                        forward = targetState > initialState,
+                        slideDistancePx = sharedAxisDistancePx
+                    )
                 },
                 label = "onboardingStep"
             ) { currentStep ->

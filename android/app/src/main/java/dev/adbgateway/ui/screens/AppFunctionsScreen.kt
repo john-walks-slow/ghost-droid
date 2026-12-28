@@ -56,6 +56,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.ui.theme.GhostGroupDivider
+import dev.adbgateway.ui.theme.GhostMotion
 import dev.adbgateway.ui.theme.GhostShapes
 import dev.adbgateway.ui.theme.SettingsGroupCard
 import dev.adbgateway.ui.theme.SettingsSectionHeader
@@ -360,7 +361,7 @@ fun AppFunctionsScreen(
                         )
                     }
                 )
-                AnimatedVisibility(visible = expandRaw) {
+                AnimatedVisibility(visible = expandRaw, enter = GhostMotion.expandEnter(), exit = GhostMotion.collapseExit()) {
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()

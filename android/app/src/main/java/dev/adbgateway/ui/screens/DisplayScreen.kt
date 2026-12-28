@@ -62,6 +62,7 @@ import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.shizuku.ShizukuState
 import dev.adbgateway.shizuku.VirtualDisplayInfo
 import dev.adbgateway.ui.theme.DisplayTabIcon
+import dev.adbgateway.ui.theme.GhostMotion
 import dev.adbgateway.ui.theme.GhostShapes
 import dev.adbgateway.ui.theme.NavBackIcon
 import dev.adbgateway.ui.theme.NavHomeIcon
@@ -321,7 +322,7 @@ fun DisplayScreen(snackbarHostState: SnackbarHostState) {
                 }
             } else {
                 // Subtle takeover banner (tonal tertiaryContainer, zero glowing border)
-                AnimatedVisibility(visible = humanTakeover) {
+                AnimatedVisibility(visible = humanTakeover, enter = GhostMotion.expandEnter(), exit = GhostMotion.collapseExit()) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = GhostShapes.InnerCard,
