@@ -25,7 +25,10 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.json.JSONObject
 
@@ -77,6 +80,37 @@ class CapabilitiesProvider(
             entries.add(builtinDemoEntry())
         }
         val trimmed = raw.trim()
+        if (trimmed.startsWith("{")) {
+            val parsedJson = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull()
+            if (parsedJson != null) {
+                for ((pkgName, pkgEntriesEl) in parsedJson) {
+                    val arr = runCatching { pkgEntriesEl.jsonArray }.getOrNull() ?: continue
+                    for (entryEl in arr) {
+                        val wrapperObj = runCatching { entryEl.jsonObject }.getOrNull() ?: continue
+                        for ((metaKey, metaValEl) in wrapperObj) {
+                            val metaObj = runCatching { metaValEl.jsonObject }.getOrNull()
+                            val fnId = metaObj?.get("id")?.let { runCatching { it.jsonArray.firstOrNull()?.jsonPrimitive?.contentOrNull }.getOrNull() }
+                                ?: metaObj?.get("schemaName")?.let { runCatching { it.jsonArray.firstOrNull()?.jsonPrimitive?.contentOrNull }.getOrNull() }
+                                ?: metaKey
+                            val category = metaObj?.get("schemaCategory")?.let { runCatching { it.jsonArray.firstOrNull()?.jsonPrimitive?.contentOrNull }.getOrNull() }.orEmpty()
+                            val svcName = metaObj?.get("serviceName")?.let { runCatching { it.jsonArray.firstOrNull()?.jsonPrimitive?.contentOrNull }.getOrNull() }.orEmpty()
+                            val desc = listOf(category, svcName).filter { it.isNotBlank() }.joinToString(" · ")
+                            val paramsSummary = metaObj?.get("parameters")?.toString()?.take(240).orEmpty()
+                            entries.add(buildJsonObject {
+                                put("package_name", pkgName)
+                                put("function_id", fnId)
+                                put("description", desc)
+                                put("schema_summary", paramsSummary)
+                                put("is_builtin_demo", false)
+                            })
+                        }
+                    }
+                }
+                return buildJsonArray {
+                    for (item in entries) add(item)
+                }
+            }
+        }
         if (trimmed.isNotEmpty()) {
             var currentPkg: String? = null
             var currentFn: String? = null
@@ -156,11 +190,11 @@ class CapabilitiesProvider(
             }
         }
         val cmd = if (filter != null) {
-            "cmd app_function list-app-functions ${shellQuote(filter)}"
+            "cmd app_function list-app-functions --user 0 --package ${shellQuote(filter)}"
         } else {
-            "cmd app_function list-app-functions"
+            "cmd app_function list-app-functions --user 0"
         }
-        val res = execShell(cmd)
+        val res = execShell(cmd, timeoutMs = 5_000L)
         if (res == null) {
             val funcs = buildJsonArray {
                 if (includeBuiltin) add(builtinDemoEntry())
@@ -305,13 +339,15 @@ class CapabilitiesProvider(
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         return when (normalized) {
             "get" -> {
-                val shellRes = execShell("cmd clipboard get", timeoutMs = 5_000L)
-                if (shellRes != null && shellRes.exitCode == 0 && !shellRes.stdout.contains("Unknown command", ignoreCase = true)) {
+                val shizukuText = withContext(Dispatchers.IO) {
+                    runCatching { shizuku.shellService?.getClipboardText() }.getOrNull()
+                }
+                if (shizukuText != null) {
                     buildJsonObject {
                         put("ok", true)
                         put("action", "get")
-                        put("text", shellRes.stdout.trimEnd('\n'))
-                        put("source", "shell")
+                        put("text", shizukuText)
+                        put("source", "shizuku_clipboard")
                     }
                 } else {
                     val clipText = withContext(Dispatchers.Main) {
@@ -335,16 +371,29 @@ class CapabilitiesProvider(
                     put("action", "set")
                     put("error", "Missing 'text' parameter for clipboard set.")
                 }
-                val success = withContext(Dispatchers.Main) {
-                    runCatching {
-                        cm?.setPrimaryClip(ClipData.newPlainText("GhostDroid", value))
-                        cm != null
-                    }.getOrDefault(false)
+                val shizukuSet = withContext(Dispatchers.IO) {
+                    runCatching { shizuku.shellService?.setClipboardText(value) == true }.getOrDefault(false)
                 }
-                buildJsonObject {
-                    put("ok", success)
-                    put("action", "set")
-                    put("text", value)
+                if (shizukuSet) {
+                    buildJsonObject {
+                        put("ok", true)
+                        put("action", "set")
+                        put("text", value)
+                        put("source", "shizuku_clipboard")
+                    }
+                } else {
+                    val success = withContext(Dispatchers.Main) {
+                        runCatching {
+                            cm?.setPrimaryClip(ClipData.newPlainText("GhostDroid", value))
+                            cm != null
+                        }.getOrDefault(false)
+                    }
+                    buildJsonObject {
+                        put("ok", success)
+                        put("action", "set")
+                        put("text", value)
+                        put("source", "clipboard_manager")
+                    }
                 }
             }
 
@@ -365,8 +414,14 @@ class CapabilitiesProvider(
         if (hasCoarse || hasFine) {
             val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
             val best: Location? = runCatching {
-                val providers = lm?.getProviders(false).orEmpty()
-                providers.mapNotNull { provider ->
+                val ordered = LinkedHashSet<String>().apply {
+                    add("fused")
+                    add(LocationManager.NETWORK_PROVIDER)
+                    add(LocationManager.GPS_PROVIDER)
+                    add(LocationManager.PASSIVE_PROVIDER)
+                    addAll(lm?.getProviders(false).orEmpty())
+                }
+                ordered.mapNotNull { provider ->
                     runCatching { lm?.getLastKnownLocation(provider) }.getOrNull()
                 }.maxByOrNull { it.time }
             }.getOrNull()
@@ -383,7 +438,7 @@ class CapabilitiesProvider(
             }
         }
 
-        val res = execShell("dumpsys location", timeoutMs = 10_000L)
+        val res = execShell("dumpsys location | grep -F -m 5 'last location=Location['", timeoutMs = 4_000L)
         if (res != null && res.exitCode == 0) {
             val locMatch = DUMPSYS_LOCATION_REGEX.find(res.stdout)
             if (locMatch != null) {

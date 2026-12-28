@@ -74,7 +74,7 @@ object FileTransferHelper {
         return buildJsonObject {
             put("ok", false)
             put("error", "PATH_NOT_ALLOWED")
-            put("message", "Path '$path' is outside allowed file roots.")
+            put("message", "Path '$path' is outside allowed file roots. Allowed roots: ${effectiveRoots.joinToString(", ")}")
             putJsonArray("allowed_roots") {
                 for (root in effectiveRoots) add(root)
             }

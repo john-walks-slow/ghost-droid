@@ -315,8 +315,12 @@ class DeviceRpcDispatcher(
                 val fnId = params["functionId"]?.jsonPrimitive?.contentOrNull
                     ?: params["function"]?.jsonPrimitive?.contentOrNull
                     ?: error("Missing functionId")
-                val paramsJson = params["paramsJson"]?.jsonPrimitive?.contentOrNull
-                    ?: params["parameters"]?.toString()
+                val rawParamsEl = params["paramsJson"] ?: params["params"] ?: params["parameters"]
+                val paramsJson = when (rawParamsEl) {
+                    null -> null
+                    is kotlinx.serialization.json.JsonPrimitive -> rawParamsEl.contentOrNull
+                    else -> rawParamsEl.toString()
+                }
                 auditLog.add("APPFN", "call $pkg#$fnId")
                 capabilitiesProvider.callAppFunction(pkg, fnId, paramsJson)
             }

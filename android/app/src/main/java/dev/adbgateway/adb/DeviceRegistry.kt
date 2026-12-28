@@ -3,6 +3,8 @@ package dev.adbgateway.adb
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
+import android.os.SystemClock
+import android.view.MotionEvent
 import dev.adbgateway.shizuku.CaptureResult
 import dev.adbgateway.shizuku.ShellExecResult
 import dev.adbgateway.shizuku.ShizukuManager
@@ -223,6 +225,30 @@ class DeviceRegistry(
                 }
             }
         }
+
+    suspend fun getClipboardText(): String? = withContext(Dispatchers.IO) {
+        runCatching { shizuku.shellService?.getClipboardText() }.getOrNull()
+    }
+
+    suspend fun setClipboardText(text: String): Boolean = withContext(Dispatchers.IO) {
+        runCatching { shizuku.shellService?.setClipboardText(text) == true }.getOrDefault(false)
+    }
+
+    suspend fun injectTap(displayId: Int, x: Float, y: Float): Boolean = withContext(Dispatchers.IO) {
+        val svc = shizuku.shellService ?: return@withContext false
+        runCatching {
+            val downTime = SystemClock.uptimeMillis()
+            val downOk = svc.injectTouchEvent(displayId, MotionEvent.ACTION_DOWN, x, y, downTime, downTime)
+            if (!downOk) return@runCatching false
+            Thread.sleep(25L)
+            svc.injectTouchEvent(displayId, MotionEvent.ACTION_UP, x, y, downTime, SystemClock.uptimeMillis())
+        }.getOrDefault(false)
+    }
+
+    suspend fun injectKey(displayId: Int, keyCode: Int): Boolean = withContext(Dispatchers.IO) {
+        val svc = shizuku.shellService ?: return@withContext false
+        runCatching { svc.injectKeyEvent(displayId, keyCode) }.getOrDefault(false)
+    }
 
     suspend fun pullFile(deviceId: String, remotePath: String): ByteArray =
         opLock.withLock {

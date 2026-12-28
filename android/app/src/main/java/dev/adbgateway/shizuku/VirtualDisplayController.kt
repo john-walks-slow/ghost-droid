@@ -142,7 +142,11 @@ class VirtualDisplayController(private val context: Context?) {
         var prevImePolicy: Int? = null
         var imeApplied = "default"
         if (trusted) {
-            val applied = applyLocalImePolicy(displayId)
+            var applied = applyLocalImePolicy(displayId)
+            if (!applied.first) {
+                runCatching { Thread.sleep(120L) }
+                applied = applyLocalImePolicy(displayId)
+            }
             if (applied.first) {
                 prevImePolicy = applied.second
                 imeApplied = "local"

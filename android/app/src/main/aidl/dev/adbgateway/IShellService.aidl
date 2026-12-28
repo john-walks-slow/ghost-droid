@@ -17,4 +17,6 @@ interface IShellService {
     void detachMirrorSurface(int displayId) = 11;
     boolean injectTouchEvent(int displayId, int action, float x, float y, long downTime, long eventTime) = 12;
     boolean injectKeyEvent(int displayId, int keyCode) = 13;
+    String getClipboardText() = 14;
+    boolean setClipboardText(String text) = 15;
 }

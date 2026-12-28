@@ -9,7 +9,6 @@ import android.graphics.Rect
 import android.os.Build
 import android.util.Base64
 import dev.adbgateway.adb.DeviceRegistry
-import dev.adbgateway.shizuku.ShellExecResult
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 import org.xmlpull.v1.XmlPullParser
@@ -75,7 +74,7 @@ data class ActRequest(
     val direction: String = "down",
     val maxSwipes: Int = 5,
     val timeoutMs: Long = 8_000L,
-    val settleMs: Long = 400L,
+    val settleMs: Long = 350L,
     val confirmed: Boolean = false
 )
 
@@ -100,17 +99,37 @@ private data class CachedSnapshot(
     val nodesById: Map<Int, UiNode>
 )
 
+private class RawXmlNode(
+    val text: String,
+    val desc: String,
+    val resId: String,
+    val clickable: Boolean,
+    val scrollable: Boolean,
+    val editable: Boolean,
+    val enabled: Boolean,
+    val x1: Int,
+    val y1: Int,
+    val x2: Int,
+    val y2: Int,
+    val children: MutableList<RawXmlNode> = mutableListOf()
+)
+
 /**
  * 2026 Mobile Agent-Computer Interface (ACI):
  * - Single-call /observe with server-side Set-of-Mark (SoM) overlay & 0..1000 normalized coords
- * - Tiered ASCII/CJK (ADBKeyboard) input with automatic IME restore
- * - Semantic & compound actions (tap_id, type_into, open_app, wait_for_element, scroll_to_text)
- * - Post-action settle + stuck-loop detection + sensitive-action guardrails
+ * - Per-display foreground resolution & semantic clickable-container node merging
+ * - Fast Binder touch/key injection + tiered ASCII/CJK (UID 2000 clipboard paste + ADBKeyboard fallback)
+ * - Post-action settle + stuck-loop detection + honest text verification
  */
 class AciEngine(private val registry: DeviceRegistry) {
     private val snapshots = ConcurrentHashMap<String, CachedSnapshot>()
     private val lastHashByDevice = ConcurrentHashMap<String, String>()
     private val sameHashStreak = ConcurrentHashMap<String, Int>()
+
+    @Volatile
+    private var cachedMainSize: Pair<Int, Int>? = null
+    @Volatile
+    private var cachedMainSizeAtMs: Long = 0L
 
     private val sensitivePackagesStandard = setOf(
         "com.eg.android.AlipayGphone",
@@ -147,7 +166,7 @@ class AciEngine(private val registry: DeviceRegistry) {
         ifNoneMatch: String? = null
     ): ObserveResponse {
         val (screenW, screenH) = getDisplaySize(deviceId, displayId)
-        val (fgPkg, fgAct, kbOpen) = getForegroundAndIme(deviceId)
+        val (fgPkg, fgAct, kbOpen) = getForegroundAndIme(deviceId, displayId)
         val rawXml = runCatching { registry.uiTree(deviceId, displayId) }.getOrDefault("")
         val nodes = parseUiNodes(rawXml, displayId, screenW, screenH)
 
@@ -177,29 +196,31 @@ class AciEngine(private val registry: DeviceRegistry) {
         var outH = screenH
 
         if (includeScreenshot && !unchanged) {
-            val shot = registry.rawScreenshotPng(deviceId, displayId)
-            secureSurface = shot.second
-            val pngBytes = shot.first
-            if (pngBytes.isNotEmpty()) {
-                val decoded = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
-                if (decoded != null) {
-                    val working = decoded.copy(Bitmap.Config.ARGB_8888, true)
-                    decoded.recycle()
-                    if (annotateSom && nodes.isNotEmpty()) {
-                        drawSetOfMark(working, nodes)
+            val shot = runCatching { registry.rawScreenshotPng(deviceId, displayId) }.getOrNull()
+            if (shot != null) {
+                secureSurface = shot.second
+                val pngBytes = shot.first
+                if (pngBytes.isNotEmpty()) {
+                    val decoded = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
+                    if (decoded != null) {
+                        val working = decoded.copy(Bitmap.Config.ARGB_8888, true)
+                        decoded.recycle()
+                        if (annotateSom && nodes.isNotEmpty()) {
+                            drawSetOfMark(working, nodes)
+                        }
+                        val scaled = if (maxWidth > 0 && working.width > maxWidth) {
+                            val targetH = (working.height.toFloat() * maxWidth / working.width).toInt().coerceAtLeast(1)
+                            Bitmap.createScaledBitmap(working, maxWidth, targetH, true).also { working.recycle() }
+                        } else {
+                            working
+                        }
+                        outW = scaled.width
+                        outH = scaled.height
+                        val (compressed, outMime) = compressBitmap(scaled, quality, format)
+                        scaled.recycle()
+                        b64 = Base64.encodeToString(compressed, Base64.NO_WRAP)
+                        mime = outMime
                     }
-                    val scaled = if (maxWidth > 0 && working.width > maxWidth) {
-                        val targetH = (working.height.toFloat() * maxWidth / working.width).toInt().coerceAtLeast(1)
-                        Bitmap.createScaledBitmap(working, maxWidth, targetH, true).also { working.recycle() }
-                    } else {
-                        working
-                    }
-                    outW = scaled.width
-                    outH = scaled.height
-                    val (compressed, outMime) = compressBitmap(scaled, quality, format)
-                    scaled.recycle()
-                    b64 = Base64.encodeToString(compressed, Base64.NO_WRAP)
-                    mime = outMime
                 }
             }
         }
@@ -225,16 +246,20 @@ class AciEngine(private val registry: DeviceRegistry) {
     suspend fun act(deviceId: String, req: ActRequest, policy: String): ActResponse {
         val displayId = req.displayId
         val devKey = "$deviceId:$displayId"
-        val (fgBefore, _, _) = getForegroundAndIme(deviceId)
-
-        if (policy != "off" && !req.confirmed && fgBefore in sensitivePackagesStandard) {
-            return ActResponse(
-                ok = false,
-                foregroundPackage = fgBefore,
-                takeoverRequired = true,
-                errorCode = "CONFIRMATION_REQUIRED",
-                message = "Foreground app '$fgBefore' is protected under '$policy' guardrail policy. Pass confirmed=true after user confirmation."
-            )
+        val fgBefore = if (policy != "off" && !req.confirmed) {
+            val (fg, _, _) = getForegroundAndIme(deviceId, displayId)
+            if (fg in sensitivePackagesStandard) {
+                return ActResponse(
+                    ok = false,
+                    foregroundPackage = fg,
+                    takeoverRequired = true,
+                    errorCode = "CONFIRMATION_REQUIRED",
+                    message = "Foreground app '$fg' is protected under '$policy' guardrail policy. Pass confirmed=true after user confirmation."
+                )
+            }
+            fg
+        } else {
+            ""
         }
 
         val (screenW, screenH) = getDisplaySize(deviceId, displayId)
@@ -256,16 +281,32 @@ class AciEngine(private val registry: DeviceRegistry) {
 
         val dFlag = if (displayId > 0) "-d $displayId " else ""
 
+        suspend fun fastTap(tx: Int, ty: Int) {
+            if (!registry.injectTap(displayId, tx.toFloat(), ty.toFloat())) {
+                registry.shell(deviceId, "input ${dFlag}tap $tx $ty")
+            }
+        }
+
+        suspend fun fastKey(keycodeStr: String) {
+            val numericCode = resolveKeyCodeInt(keycodeStr)
+            if (numericCode != null && registry.injectKey(displayId, numericCode)) {
+                return
+            }
+            registry.shell(deviceId, "input ${dFlag}keyevent $keycodeStr")
+        }
+
+        var typedNonAscii = false
+
         when (req.type) {
             "tap" -> {
                 val tx = resolveCoord(req.x ?: error("Missing x"), screenW)
                 val ty = resolveCoord(req.y ?: error("Missing y"), screenH)
-                registry.shell(deviceId, "input ${dFlag}tap $tx $ty")
+                fastTap(tx, ty)
             }
             "tap_id" -> {
                 val (node, err) = resolveNode()
                 if (err != null) return err
-                registry.shell(deviceId, "input ${dFlag}tap ${node!!.center[0]} ${node.center[1]}")
+                fastTap(node!!.center[0], node.center[1])
             }
             "long_press" -> {
                 val (tx, ty) = if (req.elementId != null) {
@@ -287,34 +328,38 @@ class AciEngine(private val registry: DeviceRegistry) {
             }
             "keyevent" -> {
                 val kc = req.keycode ?: error("Missing keycode")
-                registry.shell(deviceId, "input ${dFlag}keyevent $kc")
+                fastKey(kc)
             }
             "text" -> {
-                val err = inputTextTiered(deviceId, displayId, req.text ?: "")
+                val txt = req.text ?: ""
+                typedNonAscii = txt.any { it.code !in 32..126 }
+                val err = inputTextTiered(deviceId, displayId, txt)
                 if (err != null) return err
             }
             "type_into" -> {
                 if (req.elementId != null) {
                     val (node, err) = resolveNode()
                     if (err != null) return err
-                    registry.shell(deviceId, "input ${dFlag}tap ${node!!.center[0]} ${node.center[1]}")
-                    delay(200)
+                    fastTap(node!!.center[0], node.center[1])
+                    delay(180)
                 } else if (req.x != null && req.y != null) {
                     val tx = resolveCoord(req.x, screenW)
                     val ty = resolveCoord(req.y, screenH)
-                    registry.shell(deviceId, "input ${dFlag}tap $tx $ty")
-                    delay(200)
+                    fastTap(tx, ty)
+                    delay(180)
                 }
                 if (req.clearFirst) {
                     registry.shell(deviceId, "input ${dFlag}keycombination 113 29 || input ${dFlag}keyevent 123")
-                    registry.shell(deviceId, "input ${dFlag}keyevent 67")
-                    delay(120)
+                    fastKey("67")
+                    delay(100)
                 }
-                val err = inputTextTiered(deviceId, displayId, req.text ?: "")
+                val txt = req.text ?: ""
+                typedNonAscii = txt.any { it.code !in 32..126 }
+                val err = inputTextTiered(deviceId, displayId, txt)
                 if (err != null) return err
                 if (req.submit) {
-                    delay(150)
-                    registry.shell(deviceId, "input ${dFlag}keyevent 66")
+                    delay(120)
+                    fastKey("66")
                 }
             }
             "open_app" -> {
@@ -348,7 +393,7 @@ class AciEngine(private val registry: DeviceRegistry) {
                     if (found) {
                         return ActResponse(ok = true, screenChanged = true, screenHash = obs.screenHash, foregroundPackage = obs.foregroundPackage, message = "Found '$q'")
                     }
-                    delay(500)
+                    delay(400)
                 }
                 return ActResponse(ok = false, errorCode = "WAIT_TIMEOUT", message = "Element matching '$q' not found within ${req.timeoutMs}ms")
             }
@@ -370,8 +415,8 @@ class AciEngine(private val registry: DeviceRegistry) {
                             "right" -> listOf((screenW * 0.2).toInt(), screenH / 2, (screenW * 0.8).toInt(), screenH / 2)
                             else -> listOf(screenW / 2, (screenH * 0.75).toInt(), screenW / 2, (screenH * 0.25).toInt())
                         }
-                        registry.shell(deviceId, "input ${dFlag}swipe $x1 $y1 $x2 $y2 320")
-                        delay(450)
+                        registry.shell(deviceId, "input ${dFlag}swipe $x1 $y1 $x2 $y2 300")
+                        delay(350)
                     }
                 }
                 return ActResponse(ok = false, errorCode = "NOT_FOUND_AFTER_SCROLL", message = "'$q' not found after $maxSwipes swipes")
@@ -383,7 +428,41 @@ class AciEngine(private val registry: DeviceRegistry) {
         snapshots.remove(devKey)
         if (req.settleMs > 0) delay(req.settleMs.coerceAtMost(3_000L))
 
-        val afterObs = runCatching { observe(deviceId, displayId, includeScreenshot = false) }.getOrNull()
+        var afterObs = runCatching { observe(deviceId, displayId, includeScreenshot = false) }.getOrNull()
+
+        // Honest CJK / text verification + ADBKeyboard fallback if clipboard paste did not land
+        if ((req.type == "text" || req.type == "type_into") && !req.text.isNullOrBlank()) {
+            val snippet = req.text.trim().take(12)
+            fun textVisible(obs: ObserveResponse?): Boolean {
+                if (obs == null) return false
+                return obs.nodes.any {
+                    it.text.contains(snippet, ignoreCase = true) || it.desc.contains(snippet, ignoreCase = true)
+                }
+            }
+            var verified = textVisible(afterObs)
+            if (!verified && typedNonAscii) {
+                val fallbackApplied = tryAdbKeyboardInput(deviceId, req.text)
+                if (fallbackApplied) {
+                    delay(250)
+                    afterObs = runCatching { observe(deviceId, displayId, includeScreenshot = false) }.getOrNull()
+                    verified = textVisible(afterObs)
+                }
+            }
+            val hashAfter = afterObs?.screenHash ?: ""
+            val changedNow = prevHash.isNotEmpty() && hashAfter.isNotEmpty() && hashAfter != prevHash
+            if (!verified && !changedNow) {
+                if (hashAfter.isNotEmpty()) lastHashByDevice[devKey] = hashAfter
+                return ActResponse(
+                    ok = false,
+                    screenChanged = false,
+                    screenHash = hashAfter,
+                    foregroundPackage = afterObs?.foregroundPackage ?: fgBefore,
+                    errorCode = "TEXT_NOT_VERIFIED",
+                    message = "Text input did not appear in the UI tree and screen did not change. Ensure an EditText is focused first."
+                )
+            }
+        }
+
         val newHash = afterObs?.screenHash ?: ""
         val changed = prevHash.isNotEmpty() && newHash.isNotEmpty() && newHash != prevHash
         val streak = if (newHash.isNotEmpty() && newHash == prevHash) (sameHashStreak[devKey] ?: 0) + 1 else 0
@@ -403,7 +482,8 @@ class AciEngine(private val registry: DeviceRegistry) {
     /**
      * Tiered text input:
      * 1. Pure printable ASCII -> shell-escaped `input text`
-     * 2. Unicode / CJK / Emoji -> ADBKeyboard (`ADB_INPUT_B64`) with automatic IME save/restore
+     * 2. Unicode / CJK / Emoji -> UID 2000 clipboard + KEYCODE_PASTE (279) with clipboard restore;
+     *    if unavailable, falls back to explicit-package ADBKeyboard broadcast.
      */
     private suspend fun inputTextTiered(deviceId: String, displayId: Int, text: String): ActResponse? {
         if (text.isEmpty()) return null
@@ -415,29 +495,80 @@ class AciEngine(private val registry: DeviceRegistry) {
             return if (res.exitCode == 0) null else ActResponse(ok = false, errorCode = "INPUT_FAILED", message = res.stderr)
         }
 
-        // Unicode / CJK path via ADBKeyboard
+        // Primary Unicode/CJK path: UID 2000 clipboard + KEYCODE_PASTE (works on Display 0 & Virtual Displays without IME switch)
+        val prevClip = registry.getClipboardText()
+        val setOk = registry.setClipboardText(text)
+        if (setOk) {
+            delay(40)
+            val pasted = registry.injectKey(displayId, 279) ||
+                (registry.shell(deviceId, "input ${dFlag}keyevent 279").exitCode == 0)
+            delay(140)
+            if (prevClip != null) {
+                registry.setClipboardText(prevClip)
+            }
+            if (pasted) return null
+        }
+
+        // Fallback: ADBKeyboard explicit broadcast
+        if (tryAdbKeyboardInput(deviceId, text)) return null
+
+        return ActResponse(
+            ok = false,
+            errorCode = "CJK_INPUT_FAILED",
+            message = "Non-ASCII/CJK input failed via both Shizuku clipboard paste and ADBKeyboard."
+        )
+    }
+
+    private suspend fun tryAdbKeyboardInput(deviceId: String, text: String): Boolean {
         val imeList = registry.shell(deviceId, "ime list -s").stdout
         val adbIme = "com.android.adbkeyboard/.AdbIME"
-        if (!imeList.contains(adbIme)) {
-            return ActResponse(
-                ok = false,
-                errorCode = "CJK_IME_REQUIRED",
-                message = "Non-ASCII/Chinese text requires ADBKeyboard ($adbIme). Install ADBKeyboard.apk and run `ime enable $adbIme`."
-            )
-        }
+        if (!imeList.contains(adbIme)) return false
+
         val prevIme = registry.shell(deviceId, "settings get secure default_input_method").stdout.trim()
         val b64 = Base64.encodeToString(text.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        try {
+        return try {
             registry.shell(deviceId, "ime enable $adbIme && ime set $adbIme")
+            delay(350)
+            // Explicit package + FLAG_RECEIVER_INCLUDE_BACKGROUND (0x01000000) for Android 14+ compatibility
+            val res = registry.shell(
+                deviceId,
+                "am broadcast -a ADB_INPUT_B64 -p com.android.adbkeyboard -f 0x01000000 --es msg '$b64'"
+            )
             delay(180)
-            registry.shell(deviceId, "am broadcast -a ADB_INPUT_B64 --es msg '$b64'")
-            delay(150)
+            res.exitCode == 0
         } finally {
             if (prevIme.isNotBlank() && prevIme != "null" && prevIme != adbIme) {
                 registry.shell(deviceId, "ime set '$prevIme'")
             }
         }
-        return null
+    }
+
+    private fun resolveKeyCodeInt(keycode: String): Int? {
+        val trimmed = keycode.trim()
+        trimmed.toIntOrNull()?.let { return it }
+        return when (trimmed.uppercase().removePrefix("KEYCODE_")) {
+            "HOME" -> 3
+            "BACK" -> 4
+            "DPAD_UP" -> 19
+            "DPAD_DOWN" -> 20
+            "DPAD_LEFT" -> 21
+            "DPAD_RIGHT" -> 22
+            "DPAD_CENTER" -> 23
+            "VOLUME_UP" -> 24
+            "VOLUME_DOWN" -> 25
+            "POWER" -> 26
+            "TAB" -> 61
+            "SPACE" -> 62
+            "ENTER" -> 66
+            "DEL", "BACKSPACE" -> 67
+            "MENU" -> 82
+            "SEARCH" -> 84
+            "ESCAPE", "ESC" -> 111
+            "MOVE_END" -> 123
+            "APP_SWITCH", "RECENTS" -> 187
+            "PASTE" -> 279
+            else -> null
+        }
     }
 
     private suspend fun getDisplaySize(deviceId: String, displayId: Int): Pair<Int, Int> {
@@ -445,94 +576,185 @@ class AciEngine(private val registry: DeviceRegistry) {
             val vds = registry.listVirtualDisplays(deviceId)
             vds.firstOrNull { it.displayId == displayId }?.let { return it.width to it.height }
         }
+        val now = System.currentTimeMillis()
+        cachedMainSize?.let { cached ->
+            if (now - cachedMainSizeAtMs < 60_000L) return cached
+        }
         val out = registry.shell(deviceId, "wm size").stdout
         val m = Regex("""(\d+)x(\d+)""").findAll(out).lastOrNull()
-        return if (m != null) {
+        val size = if (m != null) {
             m.groupValues[1].toInt() to m.groupValues[2].toInt()
         } else {
             1080 to 2400
         }
+        cachedMainSize = size
+        cachedMainSizeAtMs = now
+        return size
     }
 
-    private suspend fun getForegroundAndIme(deviceId: String): Triple<String, String, Boolean> {
+    private suspend fun getForegroundAndIme(deviceId: String, displayId: Int): Triple<String, String, Boolean> {
         val out = registry.shell(
             deviceId,
-            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n 1; dumpsys input_method | grep -m 1 'mInputShown'"
+            "dumpsys activity activities | grep -E 'Display #|topResumedActivity|mResumedActivity'; dumpsys input_method | grep -m 1 'mInputShown'"
         ).stdout
-        val pkgAct = Regex("([a-zA-Z0-9_.]+)/([a-zA-Z0-9_.$]+)").find(out)
-        val pkg = pkgAct?.groupValues?.getOrNull(1) ?: ""
-        val act = pkgAct?.groupValues?.getOrNull(2) ?: ""
+        val displayHeaderRe = Regex("""Display #(\d+)""")
+        val pkgActRe = Regex("""([a-zA-Z0-9_.]+)/([a-zA-Z0-9_.$]+)""")
+
+        var currentDisplay = -1
+        var pkg = ""
+        var act = ""
+        for (line in out.lineSequence()) {
+            val dispMatch = displayHeaderRe.find(line)
+            if (dispMatch != null) {
+                currentDisplay = dispMatch.groupValues[1].toIntOrNull() ?: -1
+                continue
+            }
+            if (currentDisplay == displayId && (line.contains("topResumedActivity") || line.contains("mResumedActivity"))) {
+                val m = pkgActRe.find(line)
+                if (m != null) {
+                    pkg = m.groupValues[1]
+                    act = m.groupValues[2]
+                    break
+                }
+            }
+        }
         val kbOpen = out.contains("mInputShown=true")
         return Triple(pkg, act, kbOpen)
     }
 
     private fun parseUiNodes(xml: String, targetDisplayId: Int, screenW: Int, screenH: Int): List<UiNode> {
         if (xml.isBlank()) return emptyList()
-        val result = mutableListOf<UiNode>()
         val boundsRe = Regex("""\[(\d+),(\d+)\]\[(\d+),(\d+)\]""")
+        val roots = mutableListOf<RawXmlNode>()
+
         runCatching {
             val factory = XmlPullParserFactory.newInstance()
             val parser = factory.newPullParser()
             parser.setInput(StringReader(xml.trim()))
             var event = parser.eventType
             var insideWrongDisplay = false
-            var idx = 0
+            val stack = ArrayDeque<RawXmlNode?>()
 
             while (event != XmlPullParser.END_DOCUMENT) {
                 if (event == XmlPullParser.START_TAG) {
                     if (parser.name == "display") {
                         val dId = parser.getAttributeValue(null, "id")?.toIntOrNull()
                         insideWrongDisplay = (dId != null && dId != targetDisplayId)
-                    } else if (parser.name == "node" && !insideWrongDisplay) {
-                        val text = parser.getAttributeValue(null, "text")?.trim().orEmpty()
-                        val desc = parser.getAttributeValue(null, "content-desc")?.trim().orEmpty()
-                        val resIdFull = parser.getAttributeValue(null, "resource-id")?.trim().orEmpty()
-                        val cls = parser.getAttributeValue(null, "class").orEmpty()
-                        val clickable = parser.getAttributeValue(null, "clickable") == "true"
-                        val scrollable = parser.getAttributeValue(null, "scrollable") == "true"
-                        val editable = cls.contains("EditText")
-                        val enabled = parser.getAttributeValue(null, "enabled") != "false"
-                        if (text.isNotEmpty() || desc.isNotEmpty() || clickable || scrollable || editable) {
+                    } else if (parser.name == "node") {
+                        if (insideWrongDisplay) {
+                            stack.addLast(null)
+                        } else {
+                            val text = parser.getAttributeValue(null, "text")?.trim().orEmpty()
+                            val desc = parser.getAttributeValue(null, "content-desc")?.trim().orEmpty()
+                            val resIdFull = parser.getAttributeValue(null, "resource-id")?.trim().orEmpty()
+                            val cls = parser.getAttributeValue(null, "class").orEmpty()
+                            val clickable = parser.getAttributeValue(null, "clickable") == "true"
+                            val scrollable = parser.getAttributeValue(null, "scrollable") == "true"
+                            val editable = cls.contains("EditText")
+                            val enabled = parser.getAttributeValue(null, "enabled") != "false"
                             val bStr = parser.getAttributeValue(null, "bounds").orEmpty()
                             val m = boundsRe.find(bStr)
-                            if (m != null) {
-                                val x1 = m.groupValues[1].toInt()
-                                val y1 = m.groupValues[2].toInt()
-                                val x2 = m.groupValues[3].toInt()
-                                val y2 = m.groupValues[4].toInt()
-                                if (x2 > x1 && y2 > y1) {
-                                    val cx = (x1 + x2) / 2
-                                    val cy = (y1 + y2) / 2
-                                    val nx = ((cx * 1000L) / screenW.coerceAtLeast(1)).toInt().coerceIn(0, 1000)
-                                    val ny = ((cy * 1000L) / screenH.coerceAtLeast(1)).toInt().coerceIn(0, 1000)
-                                    val flags = buildList {
-                                        if (clickable) add("click")
-                                        if (scrollable) add("scroll")
-                                        if (editable) add("edit")
-                                        if (!enabled) add("disabled")
-                                    }
-                                    result.add(
-                                        UiNode(
-                                            id = idx++,
-                                            text = text,
-                                            desc = desc,
-                                            resId = resIdFull.substringAfterLast('/'),
-                                            bounds = listOf(x1, y1, x2, y2),
-                                            center = listOf(cx, cy),
-                                            normCenter = listOf(nx, ny),
-                                            flags = flags
-                                        )
-                                    )
+                            val node = if (m != null) {
+                                RawXmlNode(
+                                    text = text,
+                                    desc = desc,
+                                    resId = resIdFull.substringAfterLast('/'),
+                                    clickable = clickable,
+                                    scrollable = scrollable,
+                                    editable = editable,
+                                    enabled = enabled,
+                                    x1 = m.groupValues[1].toInt(),
+                                    y1 = m.groupValues[2].toInt(),
+                                    x2 = m.groupValues[3].toInt(),
+                                    y2 = m.groupValues[4].toInt()
+                                )
+                            } else {
+                                null
+                            }
+                            if (node != null) {
+                                val parent = stack.lastOrNull { it != null }
+                                if (parent != null) {
+                                    parent.children.add(node)
+                                } else {
+                                    roots.add(node)
                                 }
                             }
+                            stack.addLast(node)
                         }
                     }
-                } else if (event == XmlPullParser.END_TAG && parser.name == "display") {
-                    insideWrongDisplay = false
+                } else if (event == XmlPullParser.END_TAG) {
+                    if (parser.name == "display") {
+                        insideWrongDisplay = false
+                    } else if (parser.name == "node" && stack.isNotEmpty()) {
+                        stack.removeLast()
+                    }
                 }
                 event = parser.next()
             }
         }
+
+        val result = mutableListOf<UiNode>()
+        var idx = 0
+
+        fun collectStaticLabels(node: RawXmlNode, out: LinkedHashSet<String>, absorbed: MutableSet<RawXmlNode>) {
+            for (child in node.children) {
+                if (child.clickable || child.editable || child.scrollable) continue
+                val label = child.text.ifBlank { child.desc }
+                if (label.isNotBlank()) {
+                    out.add(label)
+                    absorbed.add(child)
+                }
+                collectStaticLabels(child, out, absorbed)
+            }
+        }
+
+        val absorbedNodes = HashSet<RawXmlNode>()
+
+        fun emitNode(node: RawXmlNode) {
+            if (node in absorbedNodes) {
+                for (c in node.children) emitNode(c)
+                return
+            }
+            var effectiveText = node.text
+            val effectiveDesc = node.desc
+            if ((node.clickable || node.editable) && effectiveText.isEmpty() && effectiveDesc.isEmpty()) {
+                val labels = LinkedHashSet<String>()
+                collectStaticLabels(node, labels, absorbedNodes)
+                if (labels.isNotEmpty()) {
+                    effectiveText = labels.joinToString(" · ").take(120)
+                }
+            }
+
+            val interesting = effectiveText.isNotEmpty() || effectiveDesc.isNotEmpty() ||
+                node.clickable || node.scrollable || node.editable
+            if (interesting && node.x2 > node.x1 && node.y2 > node.y1) {
+                val cx = (node.x1 + node.x2) / 2
+                val cy = (node.y1 + node.y2) / 2
+                val nx = ((cx * 1000L) / screenW.coerceAtLeast(1)).toInt().coerceIn(0, 1000)
+                val ny = ((cy * 1000L) / screenH.coerceAtLeast(1)).toInt().coerceIn(0, 1000)
+                val flags = buildList {
+                    if (node.clickable) add("click")
+                    if (node.scrollable) add("scroll")
+                    if (node.editable) add("edit")
+                    if (!node.enabled) add("disabled")
+                }
+                result.add(
+                    UiNode(
+                        id = idx++,
+                        text = effectiveText,
+                        desc = effectiveDesc,
+                        resId = node.resId,
+                        bounds = listOf(node.x1, node.y1, node.x2, node.y2),
+                        center = listOf(cx, cy),
+                        normCenter = listOf(nx, ny),
+                        flags = flags
+                    )
+                )
+            }
+            for (c in node.children) emitNode(c)
+        }
+
+        for (r in roots) emitNode(r)
         return result
     }
 
