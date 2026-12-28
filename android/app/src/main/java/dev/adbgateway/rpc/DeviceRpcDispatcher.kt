@@ -285,11 +285,38 @@ class DeviceRpcDispatcher(
                 capabilitiesProvider.searchContacts(query = query, limit = limit)
             }
 
-            "sms_send" -> {
-                val phone = params["phone"]?.jsonPrimitive?.contentOrNull ?: error("Missing phone")
-                val body = params["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                auditLog.add("SMS", "send to=${phone.take(16)} (${body.length} chars)")
-                capabilitiesProvider.sendSms(phone = phone, body = body)
+            "sms" -> {
+                val action = params["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+                    ?: error("Missing action (expected 'list', 'wait', or 'send')")
+                when (action) {
+                    "send" -> {
+                        val phone = params["phone"]?.jsonPrimitive?.contentOrNull ?: error("Missing phone")
+                        val body = params["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        auditLog.add("SMS", "send to=${phone.take(16)} (${body.length} chars)")
+                        capabilitiesProvider.smsSend(phone = phone, body = body)
+                    }
+                    "list" -> {
+                        val limit = params["limit"]?.jsonPrimitive?.intOrNull ?: 10
+                        val sender = params["sender"]?.jsonPrimitive?.contentOrNull
+                        val query = params["query"]?.jsonPrimitive?.contentOrNull
+                        val box = params["box"]?.jsonPrimitive?.contentOrNull ?: "inbox"
+                        auditLog.add("SMS", "list box=$box limit=$limit")
+                        capabilitiesProvider.smsList(limit = limit, sender = sender, query = query, box = box)
+                    }
+                    "wait" -> {
+                        val timeoutSec = params["timeout_sec"]?.jsonPrimitive?.intOrNull ?: 60
+                        val sender = params["sender"]?.jsonPrimitive?.contentOrNull
+                        val query = params["query"]?.jsonPrimitive?.contentOrNull
+                        val sinceMs = params["since_ms"]?.jsonPrimitive?.longOrNull
+                        auditLog.add("SMS", "wait timeout=${timeoutSec}s sender=${sender ?: "*"}")
+                        capabilitiesProvider.smsWait(timeoutSec = timeoutSec, sender = sender, query = query, sinceMs = sinceMs)
+                    }
+                    else -> buildJsonObject {
+                        put("ok", false)
+                        put("error", "INVALID_ACTION")
+                        put("message", "Unsupported sms action '$action' (expected 'list', 'wait', or 'send').")
+                    }
+                }
             }
 
             // Legacy v0.3 aliases for existing Hub compatibility
@@ -543,9 +570,24 @@ class DeviceRpcDispatcher(
                 putJsonObject("query") { put("type", "string"); put("description", "Name or phone substring to search") }
                 putJsonObject("limit") { put("type", "integer"); put("description", "Max contacts to return (default: 15, max: 50)") }
             },
-            toolDef("sms_send", "Send an SMS text message directly to the specified phone number.") {
-                putJsonObject("phone") { put("type", "string"); put("description", "Recipient phone number") }
-                putJsonObject("body") { put("type", "string"); put("description", "Draft SMS message text") }
+            buildJsonObject {
+                put("name", "sms")
+                put("description", "Full-loop SMS tool: list inbox/sent messages, block until a matching incoming SMS/OTP arrives (with automatic code extraction), or send an SMS.")
+                putJsonObject("inputSchema") {
+                    put("type", "object")
+                    putJsonArray("required") { add("action") }
+                    putJsonObject("properties") {
+                        putJsonObject("action") { put("type", "string"); put("description", "list | wait | send") }
+                        putJsonObject("phone") { put("type", "string"); put("description", "Recipient phone number (for send)") }
+                        putJsonObject("body") { put("type", "string"); put("description", "SMS message text (for send)") }
+                        putJsonObject("limit") { put("type", "integer"); put("description", "Max messages to return (default: 10, max: 50, for list)") }
+                        putJsonObject("box") { put("type", "string"); put("description", "inbox | sent | all (default: inbox, for list)") }
+                        putJsonObject("sender") { put("type", "string"); put("description", "Optional sender substring filter (for list/wait)") }
+                        putJsonObject("query") { put("type", "string"); put("description", "Optional body substring filter (for list/wait)") }
+                        putJsonObject("timeout_sec") { put("type", "integer"); put("description", "Wait timeout in seconds (default: 60, range: 5-120, for wait)") }
+                        putJsonObject("since_ms") { put("type", "integer"); put("description", "Optional epoch ms lower bound for incoming SMS (for wait)") }
+                    }
+                }
             }
         )
 

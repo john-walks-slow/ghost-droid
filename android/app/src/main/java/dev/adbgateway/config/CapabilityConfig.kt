@@ -63,10 +63,10 @@ enum class CapabilityId(
     ),
     CONTACTS_SMS(
         displayName = "通讯录与短信",
-        subtitle = "检索联系人并直接发送短信",
-        tools = listOf("contacts_search", "sms_send"),
+        subtitle = "检索联系人、收发短信与等待验证码",
+        tools = listOf("contacts_search", "sms"),
         defaultEnabled = false,
-        androidPermissions = listOf(Manifest.permission.READ_CONTACTS, Manifest.permission.SEND_SMS)
+        androidPermissions = listOf(Manifest.permission.READ_CONTACTS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS)
     );
 
     fun isAvailableOnDevice(): Boolean = Build.VERSION.SDK_INT >= minApiLevel
@@ -113,7 +113,7 @@ data class CapabilityToggles(
         "file_transfer", "push_file", "pull_file" -> CapabilityId.FILES
         "location_get", "sensors_read" -> CapabilityId.LOCATION_SENSORS
         "camera_capture" -> CapabilityId.CAMERA
-        "contacts_search", "sms_send" -> CapabilityId.CONTACTS_SMS
+        "contacts_search", "sms" -> CapabilityId.CONTACTS_SMS
         else -> null
     }
 

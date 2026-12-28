@@ -13,7 +13,6 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.provider.ContactsContract
-import android.telephony.SmsManager
 import dev.adbgateway.shizuku.ShellExecResult
 import dev.adbgateway.shizuku.ShizukuManager
 import dev.adbgateway.shizuku.ShizukuState
@@ -591,57 +590,29 @@ class CapabilitiesProvider(
         }
     }
 
-    fun sendSms(phone: String, body: String): JsonObject {
-        val cleanPhone = phone.trim()
-        if (cleanPhone.isEmpty()) {
-            return buildJsonObject {
-                put("ok", false)
-                put("error", "MISSING_PHONE")
-                put("message", "Recipient phone number is required.")
-            }
-        }
-        if (body.isBlank()) {
-            return buildJsonObject {
-                put("ok", false)
-                put("error", "MISSING_BODY")
-                put("message", "SMS message body is required.")
-            }
-        }
-        if (context.checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
-            return buildJsonObject {
-                put("ok", false)
-                put("error", "PERMISSION_REQUIRED")
-                put("message", "SEND_SMS permission is not granted. Enable 通讯录与短信 in GhostDroid Settings.")
-            }
-        }
-        return runCatching {
-            @Suppress("DEPRECATION")
-            val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                context.getSystemService(SmsManager::class.java) ?: SmsManager.getDefault()
-            } else {
-                SmsManager.getDefault()
-            }
-            val parts = smsManager.divideMessage(body)
-            if (parts.size > 1) {
-                smsManager.sendMultipartTextMessage(cleanPhone, null, parts, null, null)
-            } else {
-                smsManager.sendTextMessage(cleanPhone, null, body, null, null)
-            }
-            buildJsonObject {
-                put("ok", true)
-                put("action", "sms_sent")
-                put("phone", cleanPhone)
-                put("parts", parts.size)
-                put("body_length", body.length)
-            }
-        }.getOrElse { err ->
-            buildJsonObject {
-                put("ok", false)
-                put("error", "SMS_SEND_FAILED")
-                put("message", err.message ?: err.javaClass.simpleName)
-            }
-        }
-    }
+    private val smsHelper by lazy { SmsHelper(context) }
+
+    fun smsSend(phone: String, body: String): JsonObject =
+        smsHelper.send(phone = phone, body = body)
+
+    fun smsList(
+        limit: Int = 10,
+        sender: String? = null,
+        query: String? = null,
+        box: String = "inbox"
+    ): JsonObject = smsHelper.list(limit = limit, sender = sender, query = query, box = box)
+
+    suspend fun smsWait(
+        timeoutSec: Int = 60,
+        sender: String? = null,
+        query: String? = null,
+        sinceMs: Long? = null
+    ): JsonObject = smsHelper.waitForSms(
+        timeoutSec = timeoutSec,
+        sender = sender,
+        query = query,
+        sinceMs = sinceMs
+    )
 
     companion object {
         const val BUILTIN_DEMO_PACKAGE = "dev.adbgateway"
