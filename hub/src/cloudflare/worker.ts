@@ -3,6 +3,15 @@
  * Uses state.acceptWebSocket() + serializeAttachment() so WebSockets survive DO hibernation
  * with zero idle disconnects and zero wasted CPU billing.
  */
+import {
+  BLOB_CHUNK_BYTES,
+  BLOB_MAX_BYTES,
+  BLOB_TTL_MS,
+  BLOB_TTL_SECONDS,
+  generateBlobId,
+  isValidBlobId,
+  sanitizeFilename,
+} from "../core/blob.js";
 import { handleMcpRpc, SERVER_INFO } from "../core/mcp.js";
 import {
   PAIRING_TTL_SECONDS,
@@ -47,6 +56,7 @@ export class HubDurableObject implements DeviceBridge {
     string,
     { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
   >();
+  private blobTablesReady = false;
 
   constructor(private readonly state: DurableObjectState, private readonly env: Env) {
     // Allow Cloudflare edge to auto-reply to lightweight pings without even waking DO if needed
@@ -55,6 +65,82 @@ export class HubDurableObject implements DeviceBridge {
     } catch {
       // Ignore if unsupported
     }
+  }
+
+  private ensureBlobTables(): void {
+    if (this.blobTablesReady) return;
+    const sql = this.state.storage.sql;
+    sql.exec(
+      `CREATE TABLE IF NOT EXISTS blobs (
+        id TEXT PRIMARY KEY,
+        filename TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      )`
+    );
+    sql.exec(
+      `CREATE TABLE IF NOT EXISTS blob_chunks (
+        blob_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (blob_id, seq)
+      )`
+    );
+    this.blobTablesReady = true;
+  }
+
+  private purgeExpiredBlobs(now = Date.now()): void {
+    this.ensureBlobTables();
+    const sql = this.state.storage.sql;
+    sql.exec(
+      "DELETE FROM blob_chunks WHERE blob_id IN (SELECT id FROM blobs WHERE expires_at <= ?)",
+      now
+    );
+    sql.exec("DELETE FROM blobs WHERE expires_at <= ?", now);
+  }
+
+  private deleteBlobData(blobId: string): void {
+    this.ensureBlobTables();
+    const sql = this.state.storage.sql;
+    sql.exec("DELETE FROM blob_chunks WHERE blob_id = ?", blobId);
+    sql.exec("DELETE FROM blobs WHERE id = ?", blobId);
+  }
+
+  private async scheduleBlobAlarm(): Promise<void> {
+    this.ensureBlobTables();
+    const rows = this.state.storage.sql
+      .exec("SELECT MIN(expires_at) AS next_expiry FROM blobs")
+      .toArray() as Array<{ next_expiry: number | null }>;
+    const nextExpiry = rows[0]?.next_expiry;
+    if (typeof nextExpiry === "number" && nextExpiry > 0) {
+      try {
+        await this.state.storage.setAlarm(nextExpiry);
+      } catch {
+        // Ignore if alarm scheduling is unavailable
+      }
+    }
+  }
+
+  async alarm(): Promise<void> {
+    this.purgeExpiredBlobs();
+    await this.scheduleBlobAlarm();
+  }
+
+  private extractToken(request: Request, url: URL): string {
+    const auth = request.headers.get("Authorization") ?? "";
+    if (auth.startsWith("Bearer ")) {
+      return auth.slice(7).trim();
+    }
+    return url.searchParams.get("token")?.trim() ?? "";
+  }
+
+  private isAuthorizedForBlob(request: Request, url: URL): boolean {
+    const token = this.extractToken(request, url);
+    if (!token) return false;
+    if (token === this.env.HUB_AUTH_TOKEN) return true;
+    if (this.env.DEVICE_ENROLL_TOKEN && token === this.env.DEVICE_ENROLL_TOKEN) return true;
+    return false;
   }
 
   private runtime(): HubRuntimeConfig {
@@ -122,7 +208,7 @@ export class HubDurableObject implements DeviceBridge {
         status: 204,
         headers: {
           "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+          "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
           "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id",
         },
       });
@@ -208,6 +294,205 @@ export class HubDurableObject implements DeviceBridge {
         device_name: resolvedName,
         hub_url: url.origin,
       });
+    }
+
+    // Temporary Binary Blob Relay (streaming SQLite-backed, 10-min TTL, max 64 MB)
+    if (path === "/blob" && (request.method === "PUT" || request.method === "POST")) {
+      if (!this.isAuthorizedForBlob(request, url)) {
+        return Response.json(
+          { error: "Unauthorized" },
+          { status: 401, headers: { "WWW-Authenticate": "Bearer" } }
+        );
+      }
+
+      const contentLengthHeader = request.headers.get("Content-Length");
+      if (contentLengthHeader) {
+        const declaredLen = Number(contentLengthHeader);
+        if (Number.isFinite(declaredLen) && declaredLen > BLOB_MAX_BYTES) {
+          return Response.json(
+            { ok: false, error: `Payload exceeds maximum size of ${BLOB_MAX_BYTES} bytes` },
+            { status: 413 }
+          );
+        }
+      }
+
+      const now = Date.now();
+      this.purgeExpiredBlobs(now);
+
+      const blobId = generateBlobId();
+      const filename = sanitizeFilename(url.searchParams.get("filename"));
+      const contentType = request.headers.get("Content-Type")?.trim() || "application/octet-stream";
+      const expiresAt = now + BLOB_TTL_MS;
+      const sql = this.state.storage.sql;
+
+      let totalBytes = 0;
+      let seq = 0;
+      let pendingBuf = new Uint8Array(BLOB_CHUNK_BYTES);
+      let pendingLen = 0;
+
+      const flushChunk = (chunk: Uint8Array): void => {
+        if (chunk.byteLength === 0) return;
+        sql.exec(
+          "INSERT INTO blob_chunks (blob_id, seq, data) VALUES (?, ?, ?)",
+          blobId,
+          seq++,
+          chunk
+        );
+      };
+
+      try {
+        if (request.body) {
+          const reader = request.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+
+            totalBytes += value.byteLength;
+            if (totalBytes > BLOB_MAX_BYTES) {
+              try { await reader.cancel(); } catch {}
+              this.deleteBlobData(blobId);
+              return Response.json(
+                { ok: false, error: `Payload exceeds maximum size of ${BLOB_MAX_BYTES} bytes` },
+                { status: 413 }
+              );
+            }
+
+            let offset = 0;
+            while (offset < value.byteLength) {
+              const space = BLOB_CHUNK_BYTES - pendingLen;
+              const copyLen = Math.min(space, value.byteLength - offset);
+              pendingBuf.set(value.subarray(offset, offset + copyLen), pendingLen);
+              pendingLen += copyLen;
+              offset += copyLen;
+              if (pendingLen === BLOB_CHUNK_BYTES) {
+                flushChunk(pendingBuf.slice(0, pendingLen));
+                pendingLen = 0;
+              }
+            }
+          }
+        }
+        if (pendingLen > 0) {
+          flushChunk(pendingBuf.slice(0, pendingLen));
+        }
+
+        sql.exec(
+          "INSERT INTO blobs (id, filename, content_type, size, expires_at) VALUES (?, ?, ?, ?, ?)",
+          blobId,
+          filename,
+          contentType,
+          totalBytes,
+          expiresAt
+        );
+      } catch (err) {
+        this.deleteBlobData(blobId);
+        return Response.json(
+          { ok: false, error: `Failed to store blob: ${err instanceof Error ? err.message : String(err)}` },
+          { status: 500 }
+        );
+      }
+
+      await this.scheduleBlobAlarm();
+
+      return Response.json(
+        {
+          ok: true,
+          id: blobId,
+          filename,
+          bytes: totalBytes,
+          expires_in_sec: BLOB_TTL_SECONDS,
+          url: `${url.origin}/blob/${blobId}`,
+        },
+        { headers: { "Access-Control-Allow-Origin": "*" } }
+      );
+    }
+
+    if (path.startsWith("/blob/")) {
+      const blobId = path.slice("/blob/".length);
+      if (!isValidBlobId(blobId)) {
+        return Response.json({ error: "Not found" }, { status: 404 });
+      }
+
+      if (request.method === "GET") {
+        const now = Date.now();
+        this.purgeExpiredBlobs(now);
+        const rows = this.state.storage.sql
+          .exec("SELECT id, filename, content_type, size, expires_at FROM blobs WHERE id = ?", blobId)
+          .toArray() as Array<{
+            id: string;
+            filename: string;
+            content_type: string;
+            size: number;
+            expires_at: number;
+          }>;
+        const meta = rows[0];
+        if (!meta) {
+          return Response.json({ error: "Blob not found or expired" }, { status: 404 });
+        }
+        if (now >= meta.expires_at) {
+          this.deleteBlobData(blobId);
+          return Response.json({ error: "Blob not found or expired" }, { status: 404 });
+        }
+
+        const safeName = sanitizeFilename(meta.filename);
+        const sql = this.state.storage.sql;
+        let nextSeq = 0;
+
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            const chunkRows = sql
+              .exec(
+                "SELECT seq, data FROM blob_chunks WHERE blob_id = ? AND seq >= ? ORDER BY seq ASC LIMIT 1",
+                blobId,
+                nextSeq
+              )
+              .toArray() as Array<{ seq: number; data: ArrayBuffer | Uint8Array }>;
+            if (chunkRows.length === 0) {
+              controller.close();
+              return;
+            }
+            const row = chunkRows[0];
+            nextSeq = row.seq + 1;
+            const bytes =
+              row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data);
+            controller.enqueue(bytes);
+          },
+        });
+
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "Content-Type": meta.content_type || "application/octet-stream",
+            "Content-Length": String(meta.size),
+            "Content-Disposition": `attachment; filename="${safeName}"`,
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+          },
+        });
+      }
+
+      if (request.method === "DELETE") {
+        if (!this.isAuthorizedForBlob(request, url)) {
+          return Response.json(
+            { error: "Unauthorized" },
+            { status: 401, headers: { "WWW-Authenticate": "Bearer" } }
+          );
+        }
+        this.ensureBlobTables();
+        const existing = this.state.storage.sql
+          .exec("SELECT id FROM blobs WHERE id = ?", blobId)
+          .toArray() as Array<{ id: string }>;
+        if (existing.length === 0) {
+          return Response.json({ error: "Blob not found or expired" }, { status: 404 });
+        }
+        this.deleteBlobData(blobId);
+        return Response.json(
+          { ok: true, id: blobId },
+          { headers: { "Access-Control-Allow-Origin": "*" } }
+        );
+      }
+
+      return Response.json({ error: "Method not allowed" }, { status: 405 });
     }
 
     const auth = request.headers.get("Authorization") ?? "";

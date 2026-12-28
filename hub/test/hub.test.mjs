@@ -10,6 +10,15 @@ import {
   isValidPairingCode,
   normalizePairingCode,
 } from "../dist/core/pairing.js";
+import {
+  BLOB_CHUNK_BYTES,
+  BLOB_MAX_BYTES,
+  BLOB_TTL_MS,
+  BLOB_TTL_SECONDS,
+  generateBlobId,
+  isValidBlobId,
+  sanitizeFilename,
+} from "../dist/core/blob.js";
 
 function connectMockDevice(wsUrl, deviceId, model, token) {
   return new Promise((resolve, reject) => {
@@ -123,6 +132,9 @@ test("v0.3 NodeHub: Reverse WSS multi-device auto-registration + Streamable HTTP
     assert.ok(initJson.result.instructions.includes("GhostDroid controls a real Android device via Shizuku (UID 2000)."));
     assert.ok(initJson.result.instructions.includes("CAPABILITY_DISABLED"));
     assert.ok(initJson.result.instructions.includes("HUMAN_TAKEOVER_ACTIVE"));
+    assert.ok(initJson.result.instructions.includes("sms"));
+    assert.ok(initJson.result.instructions.includes("file_transfer"));
+    assert.ok(initJson.result.instructions.includes("/blob"));
 
     // 5. MCP list_devices returns both phone & tablet
     const listJson = await (await fetch(`${baseUrl}/mcp`, {
@@ -324,6 +336,128 @@ test("v0.4 NodeHub: /pair/code & /pair/redeem auth, normalization, replay, expir
     });
     assert.equal(rlRes.status, 429);
     assert.equal((await rlRes.json()).ok, false);
+  } finally {
+    await hub.close();
+  }
+});
+
+test("v0.6.1 Blob helpers: constants, 192-bit base64url ID generation, validation, and filename sanitization", () => {
+  assert.equal(BLOB_TTL_MS, 10 * 60 * 1000);
+  assert.equal(BLOB_TTL_SECONDS, 600);
+  assert.equal(BLOB_MAX_BYTES, 64 * 1024 * 1024);
+  assert.equal(BLOB_CHUNK_BYTES, 512 * 1024);
+
+  const seen = new Set();
+  for (let i = 0; i < 100; i++) {
+    const id = generateBlobId((b) => randomFillSync(b));
+    assert.equal(id.length, 32);
+    assert.equal(isValidBlobId(id), true);
+    assert.equal(seen.has(id), false);
+    seen.add(id);
+  }
+
+  assert.equal(isValidBlobId(""), false);
+  assert.equal(isValidBlobId("short"), false);
+  assert.equal(isValidBlobId("a".repeat(31) + "="), false);
+  assert.equal(isValidBlobId("../etc/passwd"), false);
+
+  assert.equal(sanitizeFilename(null), "blob.bin");
+  assert.equal(sanitizeFilename(undefined), "blob.bin");
+  assert.equal(sanitizeFilename(""), "blob.bin");
+  assert.equal(sanitizeFilename("   "), "blob.bin");
+  assert.equal(sanitizeFilename("app-release.apk"), "app-release.apk");
+  assert.equal(sanitizeFilename("../../evil/path/photo.jpg"), "photo.jpg");
+  assert.equal(sanitizeFilename("C:\\Users\\test\\doc.pdf"), "doc.pdf");
+  assert.equal(sanitizeFilename('bad"name;\r\nX-Inject: 1.apk'), "bad_name___X-Inject_ 1.apk");
+  assert.equal(sanitizeFilename(".hidden"), "hidden");
+  assert.equal(sanitizeFilename("a".repeat(200) + ".bin").length, 128);
+});
+
+test("v0.6.1 NodeHub: /blob relay PUT/POST/GET/DELETE, auth modes, capability URL, and TTL expiry", async () => {
+  let fakeNow = 1_700_000_000_000;
+  const hub = new NodeHub({
+    host: "127.0.0.1",
+    port: 0,
+    hubAuthToken: "hub-secret",
+    deviceEnrollToken: "dev-enroll-secret",
+    now: () => fakeNow,
+  });
+  const { port } = await hub.listen();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const payload = Buffer.alloc(1024 * 128 + 137);
+    randomFillSync(payload);
+
+    // 1. Unauthorized upload -> 401
+    const unauthPut = await fetch(`${baseUrl}/blob?filename=test.apk`, {
+      method: "PUT",
+      body: payload,
+    });
+    assert.equal(unauthPut.status, 401);
+
+    // 2. PUT upload with HUB_AUTH_TOKEN Bearer header
+    const putRes = await fetch(`${baseUrl}/blob?filename=../dir/app.apk`, {
+      method: "PUT",
+      headers: {
+        Authorization: "Bearer hub-secret",
+        "Content-Type": "application/vnd.android.package-archive",
+      },
+      body: payload,
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = await putRes.json();
+    assert.equal(putJson.ok, true);
+    assert.equal(isValidBlobId(putJson.id), true);
+    assert.equal(putJson.filename, "app.apk");
+    assert.equal(putJson.bytes, payload.length);
+    assert.equal(putJson.expires_in_sec, 600);
+    assert.equal(putJson.url, `${baseUrl}/blob/${putJson.id}`);
+
+    // 3. GET capability URL WITHOUT Authorization header returns exact bytes + headers
+    const getRes = await fetch(putJson.url);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.headers.get("content-type"), "application/vnd.android.package-archive");
+    assert.equal(getRes.headers.get("content-length"), String(payload.length));
+    assert.equal(getRes.headers.get("content-disposition"), 'attachment; filename="app.apk"');
+    const downloaded = Buffer.from(await getRes.arrayBuffer());
+    assert.deepEqual(downloaded, payload);
+
+    // 4. POST upload using ?token= and DEVICE_ENROLL_TOKEN (simulating remote phone upload)
+    const smallPayload = Buffer.from("hello-from-5g-phone");
+    const postRes = await fetch(`${baseUrl}/blob?filename=log.txt&token=dev-enroll-secret`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: smallPayload,
+    });
+    assert.equal(postRes.status, 200);
+    const postJson = await postRes.json();
+    assert.equal(postJson.ok, true);
+    assert.equal(postJson.bytes, smallPayload.length);
+    assert.equal(postJson.filename, "log.txt");
+
+    // 5. DELETE requires auth, then removes blob -> subsequent GET is 404
+    const unauthDel = await fetch(putJson.url, { method: "DELETE" });
+    assert.equal(unauthDel.status, 401);
+
+    const delRes = await fetch(putJson.url, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer hub-secret" },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal((await delRes.json()).ok, true);
+
+    const getAfterDel = await fetch(putJson.url);
+    assert.equal(getAfterDel.status, 404);
+
+    // 6. TTL expiry: advance clock by 10 minutes -> GET returns 404
+    fakeNow += BLOB_TTL_MS;
+    const getExpired = await fetch(postJson.url);
+    assert.equal(getExpired.status, 404);
+
+    // 7. Invalid / unknown blob ID -> 404
+    const badId = await fetch(`${baseUrl}/blob/not-a-valid-id`);
+    assert.equal(badId.status, 404);
   } finally {
     await hub.close();
   }

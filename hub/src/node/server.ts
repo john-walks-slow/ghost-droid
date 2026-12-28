@@ -7,8 +7,19 @@
  *   - GET  /health    (Liveness + connected device count)
  */
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import nodePath from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
+import {
+  BLOB_MAX_BYTES,
+  BLOB_TTL_MS,
+  BLOB_TTL_SECONDS,
+  generateBlobId,
+  isValidBlobId,
+  sanitizeFilename,
+} from "../core/blob.js";
 import { handleMcpRpc, SERVER_INFO } from "../core/mcp.js";
 import {
   PAIRING_TTL_SECONDS,
@@ -53,6 +64,15 @@ interface ConnectedAgent {
   meta: DeviceMeta;
 }
 
+interface BlobMeta {
+  id: string;
+  filename: string;
+  contentType: string;
+  size: number;
+  expiresAt: number;
+  filePath: string;
+}
+
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a);
   const bb = Buffer.from(b);
@@ -66,6 +86,8 @@ export class NodeHub implements DeviceBridge {
   private readonly sessions = new Set<string>();
   private readonly pairingCodes = new Map<string, PairingCodeRecord>();
   private readonly pairRateLimits = new Map<string, PairingRateLimitRecord>();
+  private readonly blobs = new Map<string, BlobMeta>();
+  private readonly blobDir = nodePath.join(os.tmpdir(), "ghostdroid-blobs");
   public readonly server: http.Server;
   private readonly wss: WebSocketServer;
   private readonly opts: Required<Omit<NodeHubOptions, "publicWsUrl">> & { publicWsUrl?: string };
@@ -238,6 +260,44 @@ export class NodeHub implements DeviceBridge {
     return true;
   }
 
+  private isAuthorizedForBlob(req: http.IncomingMessage, url: URL): boolean {
+    const auth = req.headers.authorization ?? "";
+    const token = auth.startsWith("Bearer ")
+      ? auth.slice(7).trim()
+      : url.searchParams.get("token")?.trim() ?? "";
+    if (!token) return false;
+    return safeEqual(token, this.opts.hubAuthToken) || safeEqual(token, this.opts.deviceEnrollToken);
+  }
+
+  private resolveOrigin(req: http.IncomingMessage): string {
+    const host = req.headers.host ?? `${this.opts.host}:${this.opts.port}`;
+    const forwardedProto = req.headers["x-forwarded-proto"];
+    const proto =
+      (typeof forwardedProto === "string" ? forwardedProto.split(",")[0].trim() : "") ||
+      (this.opts.publicWsUrl?.startsWith("wss://") ? "https" : "http");
+    return `${proto}://${host}`;
+  }
+
+  private deleteBlobEntry(blobId: string): void {
+    const meta = this.blobs.get(blobId);
+    if (meta) {
+      this.blobs.delete(blobId);
+      try {
+        fs.unlinkSync(meta.filePath);
+      } catch {
+        // Ignore if already deleted
+      }
+    }
+  }
+
+  private purgeExpiredBlobs(now = this.opts.now()): void {
+    for (const [id, meta] of this.blobs) {
+      if (now >= meta.expiresAt) {
+        this.deleteBlobEntry(id);
+      }
+    }
+  }
+
   private sendJson(
     res: http.ServerResponse,
     status: number,
@@ -270,7 +330,7 @@ export class NodeHub implements DeviceBridge {
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
         "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
         "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id",
       });
       res.end();
@@ -508,6 +568,147 @@ export class NodeHub implements DeviceBridge {
       return;
     }
 
+    // Temporary Binary Blob Relay (streaming temp-file backed, 10-min TTL, max 64 MB)
+    if (path === "/blob" && (req.method === "PUT" || req.method === "POST")) {
+      if (!this.isAuthorizedForBlob(req, url)) {
+        this.sendJson(res, 401, { error: "Unauthorized: Bearer token or ?token= required" }, { "WWW-Authenticate": "Bearer" });
+        req.resume();
+        return;
+      }
+
+      const contentLengthHeader = req.headers["content-length"];
+      if (contentLengthHeader) {
+        const declaredLen = Number(contentLengthHeader);
+        if (Number.isFinite(declaredLen) && declaredLen > BLOB_MAX_BYTES) {
+          this.sendJson(res, 413, { ok: false, error: `Payload exceeds maximum size of ${BLOB_MAX_BYTES} bytes` });
+          req.resume();
+          return;
+        }
+      }
+
+      const now = this.opts.now();
+      this.purgeExpiredBlobs(now);
+
+      try {
+        fs.mkdirSync(this.blobDir, { recursive: true });
+      } catch (err) {
+        this.sendJson(res, 500, { ok: false, error: `Failed to initialize blob storage: ${String(err)}` });
+        req.resume();
+        return;
+      }
+
+      const blobId = generateBlobId((b) => crypto.randomFillSync(b));
+      const filename = sanitizeFilename(url.searchParams.get("filename"));
+      const contentTypeHeader = req.headers["content-type"];
+      const contentType =
+        (typeof contentTypeHeader === "string" && contentTypeHeader.trim()) || "application/octet-stream";
+      const filePath = nodePath.join(this.blobDir, `${blobId}.bin`);
+      const expiresAt = now + BLOB_TTL_MS;
+
+      let totalBytes = 0;
+      let tooLarge = false;
+      const writeStream = fs.createWriteStream(filePath);
+
+      try {
+        for await (const rawChunk of req) {
+          const chunk = typeof rawChunk === "string" ? Buffer.from(rawChunk) : (rawChunk as Buffer);
+          totalBytes += chunk.length;
+          if (totalBytes > BLOB_MAX_BYTES) {
+            tooLarge = true;
+            break;
+          }
+          if (!writeStream.write(chunk)) {
+            await new Promise<void>((resolve, reject) => {
+              writeStream.once("drain", resolve);
+              writeStream.once("error", reject);
+            });
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          writeStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
+        });
+      } catch (err) {
+        writeStream.destroy();
+        try { fs.unlinkSync(filePath); } catch {}
+        this.sendJson(res, 500, { ok: false, error: `Failed to store blob: ${String(err)}` });
+        return;
+      }
+
+      if (tooLarge) {
+        try { fs.unlinkSync(filePath); } catch {}
+        this.sendJson(res, 413, { ok: false, error: `Payload exceeds maximum size of ${BLOB_MAX_BYTES} bytes` });
+        req.resume();
+        return;
+      }
+
+      this.blobs.set(blobId, { id: blobId, filename, contentType, size: totalBytes, expiresAt, filePath });
+      const origin = this.resolveOrigin(req);
+
+      this.sendJson(res, 200, {
+        ok: true,
+        id: blobId,
+        filename,
+        bytes: totalBytes,
+        expires_in_sec: BLOB_TTL_SECONDS,
+        url: `${origin}/blob/${blobId}`,
+      });
+      return;
+    }
+
+    if (path.startsWith("/blob/")) {
+      const blobId = path.slice("/blob/".length);
+      if (!isValidBlobId(blobId)) {
+        this.sendJson(res, 404, { error: "Not found" });
+        return;
+      }
+
+      if (req.method === "GET") {
+        const now = this.opts.now();
+        this.purgeExpiredBlobs(now);
+        const meta = this.blobs.get(blobId);
+        if (!meta || !fs.existsSync(meta.filePath)) {
+          if (meta) this.deleteBlobEntry(blobId);
+          this.sendJson(res, 404, { error: "Blob not found or expired" });
+          return;
+        }
+        const safeName = sanitizeFilename(meta.filename);
+        res.writeHead(200, {
+          "Content-Type": meta.contentType || "application/octet-stream",
+          "Content-Length": String(meta.size),
+          "Content-Disposition": `attachment; filename="${safeName}"`,
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": "*",
+        });
+        const readStream = fs.createReadStream(meta.filePath);
+        readStream.on("error", () => {
+          if (!res.headersSent) {
+            this.sendJson(res, 500, { error: "Failed to read blob" });
+          } else {
+            res.destroy();
+          }
+        });
+        readStream.pipe(res);
+        return;
+      }
+
+      if (req.method === "DELETE") {
+        if (!this.isAuthorizedForBlob(req, url)) {
+          this.sendJson(res, 401, { error: "Unauthorized: Bearer token or ?token= required" }, { "WWW-Authenticate": "Bearer" });
+          return;
+        }
+        if (!this.blobs.has(blobId)) {
+          this.sendJson(res, 404, { error: "Blob not found or expired" });
+          return;
+        }
+        this.deleteBlobEntry(blobId);
+        this.sendJson(res, 200, { ok: true, id: blobId });
+        return;
+      }
+
+      this.sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
     this.sendJson(res, 404, { error: "Not found" });
   }
 
@@ -522,6 +723,9 @@ export class NodeHub implements DeviceBridge {
   }
 
   close(): Promise<void> {
+    for (const id of Array.from(this.blobs.keys())) {
+      this.deleteBlobEntry(id);
+    }
     return new Promise((resolve) => {
       for (const a of this.agents.values()) a.ws.close();
       this.agents.clear();

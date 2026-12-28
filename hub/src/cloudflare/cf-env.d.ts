@@ -7,10 +7,21 @@ declare global {
     idFromName(name: string): DurableObjectId;
     get(id: DurableObjectId): DurableObjectStub;
   }
+  interface SqlStorageCursor<T = Record<string, unknown>> {
+    toArray(): T[];
+    one(): T;
+  }
+  interface SqlStorage {
+    exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlStorageCursor<T>;
+  }
   interface DurableObjectStorage {
     get<T = unknown>(key: string): Promise<T | undefined>;
     put<T = unknown>(key: string, value: T): Promise<void>;
     delete(key: string): Promise<boolean>;
+    setAlarm(scheduledTime: number | Date): Promise<void>;
+    getAlarm(): Promise<number | null>;
+    deleteAlarm(): Promise<void>;
+    sql: SqlStorage;
   }
   interface DurableObjectState {
     storage: DurableObjectStorage;
