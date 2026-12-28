@@ -38,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.ui.onboarding.OnboardingScreen
+import dev.adbgateway.ui.screens.ApiConfigScreen
 import dev.adbgateway.ui.screens.AppFunctionsScreen
 import dev.adbgateway.ui.screens.DisplayScreen
 import dev.adbgateway.ui.screens.HomeScreen
@@ -51,6 +52,7 @@ private enum class ActiveSubPage {
     NONE,
     LAN_CONFIG,
     REMOTE_CONFIG,
+    API_CONFIG,
     APP_FUNCTIONS
 }
 
@@ -171,6 +173,11 @@ private fun GhostDroidRoot() {
                             onBack = { activeSubPage = ActiveSubPage.NONE }
                         )
 
+                        ActiveSubPage.API_CONFIG -> ApiConfigScreen(
+                            snackbarHostState = snackbarHostState,
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
+                        )
+
                         ActiveSubPage.APP_FUNCTIONS -> AppFunctionsScreen(
                             snackbarHostState = snackbarHostState,
                             onBack = { activeSubPage = ActiveSubPage.NONE }
@@ -189,7 +196,8 @@ private fun GhostDroidRoot() {
                                         onNavigateToCapabilities = { selectedTab = 2 },
                                         onNavigateToAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
                                         onOpenLanConfig = { activeSubPage = ActiveSubPage.LAN_CONFIG },
-                                        onOpenRemoteConfig = { activeSubPage = ActiveSubPage.REMOTE_CONFIG }
+                                        onOpenRemoteConfig = { activeSubPage = ActiveSubPage.REMOTE_CONFIG },
+                                        onOpenApiConfig = { activeSubPage = ActiveSubPage.API_CONFIG }
                                     )
 
                                     1 -> DisplayScreen(snackbarHostState = snackbarHostState)
@@ -199,6 +207,7 @@ private fun GhostDroidRoot() {
                                         autoExpandLogs = autoExpandLogs,
                                         onLogsExpandedConsumed = { autoExpandLogs = false },
                                         onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
+                                        onOpenApiConfig = { activeSubPage = ActiveSubPage.API_CONFIG },
                                         onReopenOnboarding = { forceOnboarding = true }
                                     )
                                 }

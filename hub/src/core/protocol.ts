@@ -28,11 +28,15 @@ export interface PingMessage {
   shizukuConnected?: boolean;
 }
 
+export type RpcSurface = "mcp" | "api";
+
 export interface RpcRequestMessage {
   type: "rpc_req";
   id: string;
   method: string;
   params: Record<string, unknown>;
+  /** Defaults to "mcp" on the Android agent if omitted. */
+  surface?: RpcSurface;
 }
 
 export interface RpcResponseMessage {
@@ -42,6 +46,13 @@ export interface RpcResponseMessage {
   result?: unknown;
   error?: string;
   errorCode?: string;
+}
+
+export class DeviceRpcError extends Error {
+  constructor(message: string, public readonly code?: string) {
+    super(message);
+    this.name = "DeviceRpcError";
+  }
 }
 
 export type AgentInboundMessage = RegisterMessage | PingMessage | RpcResponseMessage;
@@ -57,7 +68,8 @@ export interface DeviceBridge {
     deviceId: string | undefined,
     method: string,
     params: Record<string, unknown>,
-    timeoutMs?: number
+    timeoutMs?: number,
+    surface?: RpcSurface
   ): Promise<unknown>;
 }
 

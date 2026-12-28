@@ -76,7 +76,8 @@ fun HomeScreen(
     onNavigateToCapabilities: () -> Unit,
     onNavigateToAppFunctions: () -> Unit,
     onOpenLanConfig: () -> Unit,
-    onOpenRemoteConfig: () -> Unit
+    onOpenRemoteConfig: () -> Unit,
+    onOpenApiConfig: () -> Unit = {}
 ) {
     val app = AdbGatewayApp.instance
     val ctx = LocalContext.current
@@ -89,9 +90,10 @@ fun HomeScreen(
     val lanStatus by app.lanMcpServer.status.collectAsState()
     val running by GatewayForegroundService.running.collectAsState()
 
-    val anyChannelOn = cfg.lanEnabled || cfg.remoteEnabled
+    val anyChannelOn = cfg.lanEnabled || cfg.remoteEnabled || cfg.apiServerEnabled
     val shizukuReady = shizukuState == ShizukuState.CONNECTED
     val enabledCapsCount = cfg.capabilities.enabledCount()
+    val apiEnabledCapsCount = cfg.apiCapabilities.enabledCount()
     val totalCapsCount = CapabilityId.entries.size
 
     val headerSubtitle = when {
@@ -223,8 +225,10 @@ fun HomeScreen(
                             app.lanMcpServer.start(updated)
                         }
                     } else {
-                        app.lanMcpServer.stop()
-                        if (!updated.remoteEnabled) {
+                        if (!updated.shouldRunLanSocket()) {
+                            app.lanMcpServer.stop()
+                        }
+                        if (!updated.remoteEnabled && !updated.apiServerEnabled) {
                             GatewayForegroundService.stop(ctx)
                         }
                     }
@@ -274,7 +278,7 @@ fun HomeScreen(
                         }
                     } else {
                         app.wssClient.stop()
-                        if (!updated.lanEnabled) {
+                        if (!updated.lanEnabled && !updated.apiServerEnabled) {
                             GatewayForegroundService.stop(ctx)
                         }
                     }
@@ -298,6 +302,35 @@ fun HomeScreen(
 
             SettingsSectionHeader("能力与控制")
             SettingsGroupCard {
+                ListItem(
+                    modifier = Modifier.clickable(onClick = onOpenApiConfig),
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    leadingContent = {
+                        Icon(
+                            imageVector = GhostVectors.Cloud,
+                            contentDescription = null,
+                            tint = if (cfg.apiServerEnabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    },
+                    headlineContent = { Text("REST API 服务") },
+                    supportingContent = {
+                        Text(
+                            if (cfg.apiServerEnabled) {
+                                "已开启 · $apiEnabledCapsCount / $totalCapsCount 项能力"
+                            } else {
+                                "已关闭"
+                            }
+                        )
+                    },
+                    trailingContent = {
+                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null)
+                    }
+                )
+                GhostGroupDivider()
                 ListItem(
                     modifier = Modifier.clickable(onClick = onNavigateToCapabilities),
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),

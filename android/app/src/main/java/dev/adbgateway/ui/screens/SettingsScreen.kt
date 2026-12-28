@@ -91,6 +91,7 @@ fun SettingsScreen(
     autoExpandLogs: Boolean = false,
     onLogsExpandedConsumed: () -> Unit = {},
     onOpenAppFunctions: () -> Unit = {},
+    onOpenApiConfig: () -> Unit = {},
     onReopenOnboarding: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -103,10 +104,18 @@ fun SettingsScreen(
     val logs by app.auditLog.entries.collectAsState()
 
     var hasOverlayPermission by remember { mutableStateOf(app.overlayManager.hasOverlayPermission()) }
+    var notifAccessGranted by remember {
+        mutableStateOf(
+            Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners")
+                ?.contains(ctx.packageName) == true
+        )
+    }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission = app.overlayManager.hasOverlayPermission()
+                notifAccessGranted = Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners")
+                    ?.contains(ctx.packageName) == true
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -171,8 +180,33 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Section 1: 能力开关 (Capabilities)
-            SettingsSectionHeader("能力开关")
+            // Section 0: REST API 服务入口
+            SettingsSectionHeader("REST API 服务")
+            SettingsGroupCard {
+                ListItem(
+                    modifier = Modifier.clickable(onClick = onOpenApiConfig),
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("REST API 服务配置") },
+                    supportingContent = {
+                        Text(
+                            if (cfg.apiServerEnabled) {
+                                "已开启 · 独立管理 ${cfg.apiCapabilities.enabledCount()} / ${CapabilityId.entries.size} 项能力"
+                            } else {
+                                "已关闭 · 点击配置独立开关与调用示例"
+                            }
+                        )
+                    },
+                    trailingContent = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null
+                        )
+                    }
+                )
+            }
+
+            // Section 1: MCP 能力开关 (Capabilities)
+            SettingsSectionHeader("MCP 能力开关")
             SettingsGroupCard {
                 val capabilities = CapabilityId.entries
                 capabilities.forEachIndexed { index, cap ->
@@ -254,6 +288,29 @@ fun SettingsScreen(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                }
+                                if (cap == CapabilityId.NOTIFICATIONS_CLIPBOARD && !notifAccessGranted) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = "未开启通知使用权",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                runCatching {
+                                                    ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                                                }.onFailure {
+                                                    scope.launch { snackbarHostState.showSnackbar("无法打开通知使用权设置") }
+                                                }
+                                            }
+                                        ) {
+                                            Text("去开启", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
                                 }
                             }
                         },
