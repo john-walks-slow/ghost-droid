@@ -372,16 +372,16 @@ fun NavRecentsIcon(color: Color, modifier: Modifier = Modifier.size(18.dp)) {
 fun ghostSuccessColor(): Color = if (isSystemInDarkTheme()) Color(0xFF81C784) else Color(0xFF2E7D32)
 
 @Composable
-fun ghostWarningColor(): Color = if (isSystemInDarkTheme()) Color(0xFFFFB95C) else Color(0xFF8C5000)
+fun ghostWarningColor(): Color = if (isSystemInDarkTheme()) Color(0xFFFFB68B) else Color(0xFFC84B0E)
 
 @Composable
-fun ghostOnWarningColor(): Color = if (isSystemInDarkTheme()) Color(0xFF482900) else Color(0xFFFFFFFF)
+fun ghostOnWarningColor(): Color = if (isSystemInDarkTheme()) Color(0xFF4A1D06) else Color(0xFFFFFFFF)
 
 @Composable
-fun ghostWarningContainer(): Color = if (isSystemInDarkTheme()) Color(0xFF543305) else Color(0xFFFFEBCC)
+fun ghostWarningContainer(): Color = if (isSystemInDarkTheme()) Color(0xFF3A2318) else Color(0xFFFFF1E6)
 
 @Composable
-fun ghostOnWarningContainer(): Color = if (isSystemInDarkTheme()) Color(0xFFFFDFB3) else Color(0xFF381E00)
+fun ghostOnWarningContainer(): Color = if (isSystemInDarkTheme()) Color(0xFFFFE0CC) else Color(0xFF4A1D06)
 
 @Composable
 fun ghostRunningGreen(): Color = if (isSystemInDarkTheme()) Color(0xFF34B379) else Color(0xFF1E8E5A)

@@ -216,6 +216,7 @@ fun PermissionsScreen(
     val ctx = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val cfg by app.configStore.config.collectAsState()
     val shizukuState by app.shizukuManager.state.collectAsState()
 
     var refreshTick by remember { mutableIntStateOf(0) }
@@ -237,12 +238,9 @@ fun PermissionsScreen(
         refreshTick++
     }
 
-    val basePerms = remember {
-        listOf(PermissionId.SHIZUKU, PermissionId.OVERLAY, PermissionId.BATTERY_OPTIMIZATION)
-    }
-    val capabilityPerms = remember {
-        PermissionId.entries.filter { it !in basePerms }
-    }
+    val requiredSet = remember(cfg) { PermissionChecker.activeRequiredPermissions(cfg) }
+    val requiredPerms = remember(requiredSet) { PermissionId.entries.filter { it in requiredSet } }
+    val unusedPerms = remember(requiredSet) { PermissionId.entries.filter { it !in requiredSet } }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
@@ -266,71 +264,86 @@ fun PermissionsScreen(
                 .padding(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            SettingsSectionHeader("基础权限")
-            SettingsGroupCard {
-                basePerms.forEachIndexed { idx, perm ->
-                    val granted = remember(refreshTick, shizukuState) {
-                        PermissionChecker.isGranted(ctx, perm, shizukuState)
-                    }
-                    val statusText = when (perm) {
-                        PermissionId.SHIZUKU -> when (shizukuState) {
-                            ShizukuState.CONNECTED -> "已授权"
-                            ShizukuState.PERMISSION_REQUIRED -> "未授权"
-                            ShizukuState.NOT_RUNNING -> "未运行"
-                            ShizukuState.BINDING -> "检测中"
+            if (requiredPerms.isNotEmpty()) {
+                SettingsSectionHeader("需要的权限")
+                SettingsGroupCard {
+                    requiredPerms.forEachIndexed { idx, perm ->
+                        val granted = remember(refreshTick, shizukuState, perm) {
+                            PermissionChecker.isGranted(ctx, perm, shizukuState)
                         }
-                        PermissionId.BATTERY_OPTIMIZATION -> if (granted) "已允许" else "未设置"
-                        else -> if (granted) "已授权" else "未授权"
-                    }
-                    PermissionRow(
-                        title = perm.label,
-                        status = statusText,
-                        granted = granted,
-                        warning = perm == PermissionId.SHIZUKU &&
-                            (shizukuState == ShizukuState.NOT_RUNNING || shizukuState == ShizukuState.PERMISSION_REQUIRED),
-                        onClick = {
-                            if (granted) {
-                                scope.launch { snackbarHostState.showSnackbar("${perm.label}已就绪") }
-                            } else {
-                                PermissionChecker.openPermissionGrant(
-                                    context = ctx,
-                                    permission = perm,
-                                    shizukuState = shizukuState,
-                                    onRequestShizuku = { app.shizukuManager.requestPermission() },
-                                    onRequestRuntime = { runtimePermLauncher.launch(it) }
-                                )
+                        val statusText = when (perm) {
+                            PermissionId.SHIZUKU -> when (shizukuState) {
+                                ShizukuState.CONNECTED -> "已授权"
+                                ShizukuState.PERMISSION_REQUIRED -> "未授权"
+                                ShizukuState.NOT_RUNNING -> "未运行"
+                                ShizukuState.BINDING -> "检测中"
                             }
+                            PermissionId.BATTERY_OPTIMIZATION -> if (granted) "已允许" else "未设置"
+                            else -> if (granted) "已授权" else "未授权"
                         }
-                    )
-                    if (idx < basePerms.lastIndex) GhostGroupDivider()
+                        val showWarn = !granted && !(perm == PermissionId.SHIZUKU && shizukuState == ShizukuState.BINDING)
+                        PermissionRow(
+                            title = perm.label,
+                            status = statusText,
+                            granted = granted,
+                            warning = showWarn,
+                            onClick = {
+                                if (granted) {
+                                    scope.launch { snackbarHostState.showSnackbar("${perm.label}已就绪") }
+                                } else {
+                                    PermissionChecker.openPermissionGrant(
+                                        context = ctx,
+                                        permission = perm,
+                                        shizukuState = shizukuState,
+                                        onRequestShizuku = { app.shizukuManager.requestPermission() },
+                                        onRequestRuntime = { runtimePermLauncher.launch(it) }
+                                    )
+                                }
+                            }
+                        )
+                        if (idx < requiredPerms.lastIndex) GhostGroupDivider()
+                    }
                 }
             }
 
-            SettingsSectionHeader("能力权限")
-            SettingsGroupCard {
-                capabilityPerms.forEachIndexed { idx, perm ->
-                    val granted = remember(refreshTick, shizukuState) {
-                        PermissionChecker.isGranted(ctx, perm, shizukuState)
-                    }
-                    PermissionRow(
-                        title = perm.label,
-                        status = if (granted) "已授权" else "未授权",
-                        granted = granted,
-                        onClick = {
-                            if (granted) {
-                                scope.launch { snackbarHostState.showSnackbar("${perm.label}已授权") }
-                            } else {
-                                PermissionChecker.openPermissionGrant(
-                                    context = ctx,
-                                    permission = perm,
-                                    shizukuState = shizukuState,
-                                    onRequestShizuku = { app.shizukuManager.requestPermission() },
-                                    onRequestRuntime = { runtimePermLauncher.launch(it) }
-                                )
-                            }
+            if (unusedPerms.isNotEmpty()) {
+                SettingsSectionHeader("未使用的权限")
+                SettingsGroupCard {
+                    unusedPerms.forEachIndexed { idx, perm ->
+                        val granted = remember(refreshTick, shizukuState, perm) {
+                            PermissionChecker.isGranted(ctx, perm, shizukuState)
                         }
-                    )
-                    if (idx < capabilityPerms.lastIndex) GhostGroupDivider()
+                        val statusText = when (perm) {
+                            PermissionId.SHIZUKU -> when (shizukuState) {
+                                ShizukuState.CONNECTED -> "已授权"
+                                ShizukuState.PERMISSION_REQUIRED -> "未授权"
+                                ShizukuState.NOT_RUNNING -> "未运行"
+                                ShizukuState.BINDING -> "检测中"
+                            }
+                            PermissionId.BATTERY_OPTIMIZATION -> if (granted) "已允许" else "未设置"
+                            else -> if (granted) "已授权" else "未授权"
+                        }
+                        PermissionRow(
+                            title = perm.label,
+                            status = statusText,
+                            granted = granted,
+                            warning = false,
+                            onClick = {
+                                if (granted) {
+                                    scope.launch { snackbarHostState.showSnackbar("${perm.label}已授权") }
+                                } else {
+                                    PermissionChecker.openPermissionGrant(
+                                        context = ctx,
+                                        permission = perm,
+                                        shizukuState = shizukuState,
+                                        onRequestShizuku = { app.shizukuManager.requestPermission() },
+                                        onRequestRuntime = { runtimePermLauncher.launch(it) }
+                                    )
+                                }
+                            }
+                        )
+                        if (idx < unusedPerms.lastIndex) GhostGroupDivider()
+                    }
                 }
             }
 
@@ -373,7 +386,7 @@ private fun PermissionRow(
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    tint = if (warning) ghostWarningColor() else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }

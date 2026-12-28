@@ -481,7 +481,7 @@ fun HomeScreen(
                         .fillMaxWidth()
                         .clickable(onClick = onOpenPermissions),
                     shape = RoundedCornerShape(22.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer
+                    color = ghostWarningContainer()
                 ) {
                     Row(
                         modifier = Modifier
@@ -493,13 +493,13 @@ fun HomeScreen(
                         Surface(
                             modifier = Modifier.size(38.dp),
                             shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh
+                            color = ghostWarningColor().copy(alpha = 0.14f)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = GhostVectors.Shield,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = ghostWarningColor(),
                                     modifier = Modifier.size(19.dp)
                                 )
                             }
@@ -508,12 +508,13 @@ fun HomeScreen(
                             text = title,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Medium,
+                            color = ghostOnWarningContainer(),
                             modifier = Modifier.weight(1f)
                         )
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = ghostWarningColor()
                         )
                     }
                 }
