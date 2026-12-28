@@ -8,6 +8,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.SweepGradient
@@ -25,17 +26,15 @@ import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import dev.adbgateway.R
+import dev.adbgateway.config.CapabilityId
 import dev.adbgateway.config.GatewayConfigStore
 import kotlin.math.roundToInt
 
 /**
  * Non-blocking, touch-passthrough true full-screen AI control single-ring halo border
- * and optional tool-call feedback pill with tool icon. Covers status bar and bottom
- * gesture bar without insets.
+ * and optional tool-call feedback pill displaying the matching [CapabilityId] stroke icon.
  */
 class AiControlOverlayManager(
     private val context: Context,
@@ -48,6 +47,7 @@ class AiControlOverlayManager(
     private var rootContainer: FrameLayout? = null
     private var haloView: HaloBorderView? = null
     private var feedbackPill: LinearLayout? = null
+    private var feedbackIcon: CapabilityIconView? = null
     private var feedbackText: TextView? = null
     private var attached = false
 
@@ -79,7 +79,12 @@ class AiControlOverlayManager(
 
     fun hasOverlayPermission(): Boolean = Settings.canDrawOverlays(appContext)
 
-    fun notifyAiAction(displayId: Int, summary: String, showFeedback: Boolean = true) {
+    fun notifyAiAction(
+        displayId: Int,
+        summary: String,
+        showFeedback: Boolean = true,
+        capability: CapabilityId? = null
+    ) {
         val cfg = configStore.config.value
         val canDraw = hasOverlayPermission()
         val wantHalo = cfg.overlayHaloEnabled && displayId == 0 && canDraw
@@ -99,6 +104,7 @@ class AiControlOverlayManager(
                 }
                 if (wantFeedback) {
                     mainHandler.removeCallbacks(hideFeedbackRunnable)
+                    feedbackIcon?.setCapability(capability ?: CapabilityId.SCREEN_CONTROL)
                     feedbackText?.text = summary
                     feedbackPill?.let { pill ->
                         pill.visibility = View.VISIBLE
@@ -132,6 +138,7 @@ class AiControlOverlayManager(
             rootContainer = null
             haloView = null
             feedbackPill = null
+            feedbackIcon = null
             feedbackText = null
         }
     }
@@ -183,16 +190,12 @@ class AiControlOverlayManager(
             elevation = dp(6f)
         }
 
-        val iconSize = dp(15f).roundToInt()
-        val toolIcon = ImageView(appContext).apply {
-            setImageResource(R.drawable.ic_overlay_tool)
-            setColorFilter(Color.parseColor("#7DD3FC"))
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }
+        val iconSize = dp(16f).roundToInt()
+        val capIcon = CapabilityIconView(appContext)
         val iconLp = LinearLayout.LayoutParams(iconSize, iconSize).apply {
             marginEnd = dp(6f).roundToInt()
         }
-        pill.addView(toolIcon, iconLp)
+        pill.addView(capIcon, iconLp)
 
         val textView = TextView(appContext).apply {
             setTextColor(Color.parseColor("#F5F7FA"))
@@ -243,6 +246,7 @@ class AiControlOverlayManager(
         rootContainer = container
         haloView = halo
         feedbackPill = pill
+        feedbackIcon = capIcon
         feedbackText = textView
         attached = true
     }
@@ -258,6 +262,7 @@ class AiControlOverlayManager(
             rootContainer = null
             haloView = null
             feedbackPill = null
+            feedbackIcon = null
             feedbackText = null
         }
     }
@@ -268,6 +273,212 @@ class AiControlOverlayManager(
             value,
             appContext.resources.displayMetrics
         )
+
+    /**
+     * Renders the exact same 15 uniform-stroke [CapabilityId] icons as CapabilityIcons.kt
+     * directly on Android Canvas for the overlay feedback pill.
+     */
+    private class CapabilityIconView(context: Context) : View(context) {
+        private var capability: CapabilityId = CapabilityId.SCREEN_CONTROL
+        private val strokeWidthPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            1.5f,
+            context.resources.displayMetrics
+        )
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#7DD3FC")
+            style = Paint.Style.STROKE
+            strokeWidth = strokeWidthPx
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#7DD3FC")
+            style = Paint.Style.FILL
+        }
+        private val rect = RectF()
+        private val path = Path()
+
+        fun setCapability(cap: CapabilityId) {
+            if (capability != cap) {
+                capability = cap
+                invalidate()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            path.reset()
+
+            when (capability) {
+                CapabilityId.SCREEN_CONTROL -> {
+                    rect.set(w * 0.23f, h * 0.1f, w * 0.77f, h * 0.9f)
+                    canvas.drawRoundRect(rect, w * 0.1f, w * 0.1f, strokePaint)
+                    canvas.drawCircle(w * 0.5f, h * 0.43f, w * 0.11f, strokePaint)
+                    canvas.drawCircle(w * 0.5f, h * 0.43f, strokeWidthPx * 0.55f, fillPaint)
+                    canvas.drawLine(w * 0.4f, h * 0.77f, w * 0.6f, h * 0.77f, strokePaint)
+                }
+                CapabilityId.SHELL -> {
+                    rect.set(w * 0.1f, h * 0.18f, w * 0.9f, h * 0.82f)
+                    canvas.drawRoundRect(rect, w * 0.1f, w * 0.1f, strokePaint)
+                    path.moveTo(w * 0.28f, h * 0.39f)
+                    path.lineTo(w * 0.44f, h * 0.5f)
+                    path.lineTo(w * 0.28f, h * 0.61f)
+                    canvas.drawPath(path, strokePaint)
+                    canvas.drawLine(w * 0.53f, h * 0.61f, w * 0.72f, h * 0.61f, strokePaint)
+                }
+                CapabilityId.APP_FUNCTIONS -> {
+                    path.moveTo(w * 0.5f, h * 0.14f)
+                    path.quadTo(w * 0.54f, h * 0.46f, w * 0.86f, h * 0.5f)
+                    path.quadTo(w * 0.54f, h * 0.54f, w * 0.5f, h * 0.86f)
+                    path.quadTo(w * 0.46f, h * 0.54f, w * 0.14f, h * 0.5f)
+                    path.quadTo(w * 0.46f, h * 0.46f, w * 0.5f, h * 0.14f)
+                    path.close()
+                    canvas.drawPath(path, strokePaint)
+                    canvas.drawCircle(w * 0.82f, h * 0.22f, strokeWidthPx * 0.65f, fillPaint)
+                }
+                CapabilityId.NOTIFICATIONS -> {
+                    path.moveTo(w * 0.2f, h * 0.68f)
+                    path.lineTo(w * 0.27f, h * 0.58f)
+                    path.lineTo(w * 0.27f, h * 0.42f)
+                    path.cubicTo(w * 0.27f, h * 0.25f, w * 0.37f, h * 0.16f, w * 0.5f, h * 0.16f)
+                    path.cubicTo(w * 0.63f, h * 0.16f, w * 0.73f, h * 0.25f, w * 0.73f, h * 0.42f)
+                    path.lineTo(w * 0.73f, h * 0.58f)
+                    path.lineTo(w * 0.8f, h * 0.68f)
+                    path.close()
+                    canvas.drawPath(path, strokePaint)
+                    canvas.drawLine(w * 0.5f, h * 0.1f, w * 0.5f, h * 0.16f, strokePaint)
+                    path.reset()
+                    path.moveTo(w * 0.4f, h * 0.79f)
+                    path.quadTo(w * 0.5f, h * 0.9f, w * 0.6f, h * 0.79f)
+                    canvas.drawPath(path, strokePaint)
+                }
+                CapabilityId.CLIPBOARD -> {
+                    rect.set(w * 0.2f, h * 0.18f, w * 0.8f, h * 0.88f)
+                    canvas.drawRoundRect(rect, w * 0.1f, w * 0.1f, strokePaint)
+                    rect.set(w * 0.35f, h * 0.1f, w * 0.65f, h * 0.24f)
+                    canvas.drawRoundRect(rect, w * 0.05f, w * 0.05f, strokePaint)
+                    canvas.drawLine(w * 0.33f, h * 0.48f, w * 0.67f, h * 0.48f, strokePaint)
+                    canvas.drawLine(w * 0.33f, h * 0.64f, w * 0.56f, h * 0.64f, strokePaint)
+                }
+                CapabilityId.FILES -> {
+                    path.moveTo(w * 0.14f, h * 0.28f)
+                    path.quadTo(w * 0.14f, h * 0.2f, w * 0.22f, h * 0.2f)
+                    path.lineTo(w * 0.42f, h * 0.2f)
+                    path.lineTo(w * 0.5f, h * 0.3f)
+                    path.lineTo(w * 0.78f, h * 0.3f)
+                    path.quadTo(w * 0.86f, h * 0.3f, w * 0.86f, h * 0.38f)
+                    path.lineTo(w * 0.86f, h * 0.72f)
+                    path.quadTo(w * 0.86f, h * 0.8f, w * 0.78f, h * 0.8f)
+                    path.lineTo(w * 0.22f, h * 0.8f)
+                    path.quadTo(w * 0.14f, h * 0.8f, w * 0.14f, h * 0.72f)
+                    path.close()
+                    canvas.drawPath(path, strokePaint)
+                }
+                CapabilityId.CALENDAR -> {
+                    rect.set(w * 0.15f, h * 0.22f, w * 0.85f, h * 0.86f)
+                    canvas.drawRoundRect(rect, w * 0.12f, w * 0.12f, strokePaint)
+                    canvas.drawLine(w * 0.32f, h * 0.13f, w * 0.32f, h * 0.28f, strokePaint)
+                    canvas.drawLine(w * 0.68f, h * 0.13f, w * 0.68f, h * 0.28f, strokePaint)
+                    canvas.drawLine(w * 0.15f, h * 0.42f, w * 0.85f, h * 0.42f, strokePaint)
+                    canvas.drawCircle(w * 0.5f, h * 0.64f, w * 0.055f, fillPaint)
+                }
+                CapabilityId.ALARM -> {
+                    canvas.drawCircle(w * 0.5f, h * 0.54f, w * 0.33f, strokePaint)
+                    canvas.drawLine(w * 0.5f, h * 0.54f, w * 0.5f, h * 0.37f, strokePaint)
+                    canvas.drawLine(w * 0.5f, h * 0.54f, w * 0.63f, h * 0.6f, strokePaint)
+                    canvas.drawLine(w * 0.2f, h * 0.22f, w * 0.32f, h * 0.14f, strokePaint)
+                    canvas.drawLine(w * 0.8f, h * 0.22f, w * 0.68f, h * 0.14f, strokePaint)
+                }
+                CapabilityId.LOCATION -> {
+                    path.moveTo(w * 0.5f, h * 0.88f)
+                    path.cubicTo(w * 0.28f, h * 0.66f, w * 0.2f, h * 0.52f, w * 0.2f, h * 0.4f)
+                    path.cubicTo(w * 0.2f, h * 0.22f, w * 0.33f, h * 0.12f, w * 0.5f, h * 0.12f)
+                    path.cubicTo(w * 0.67f, h * 0.12f, w * 0.8f, h * 0.22f, w * 0.8f, h * 0.4f)
+                    path.cubicTo(w * 0.8f, h * 0.52f, w * 0.72f, h * 0.66f, w * 0.5f, h * 0.88f)
+                    path.close()
+                    canvas.drawPath(path, strokePaint)
+                    canvas.drawCircle(w * 0.5f, h * 0.4f, w * 0.11f, strokePaint)
+                }
+                CapabilityId.SENSORS -> {
+                    path.moveTo(w * 0.12f, h * 0.54f)
+                    path.lineTo(w * 0.28f, h * 0.54f)
+                    path.lineTo(w * 0.38f, h * 0.24f)
+                    path.lineTo(w * 0.54f, h * 0.76f)
+                    path.lineTo(w * 0.66f, h * 0.42f)
+                    path.lineTo(w * 0.74f, h * 0.54f)
+                    path.lineTo(w * 0.88f, h * 0.54f)
+                    canvas.drawPath(path, strokePaint)
+                }
+                CapabilityId.CAMERA -> {
+                    path.moveTo(w * 0.2f, h * 0.3f)
+                    path.lineTo(w * 0.31f, h * 0.3f)
+                    path.lineTo(w * 0.37f, h * 0.2f)
+                    path.lineTo(w * 0.63f, h * 0.2f)
+                    path.lineTo(w * 0.69f, h * 0.3f)
+                    path.lineTo(w * 0.8f, h * 0.3f)
+                    path.quadTo(w * 0.88f, h * 0.3f, w * 0.88f, h * 0.38f)
+                    path.lineTo(w * 0.88f, h * 0.72f)
+                    path.quadTo(w * 0.88f, h * 0.8f, w * 0.8f, h * 0.8f)
+                    path.lineTo(w * 0.2f, h * 0.8f)
+                    path.quadTo(w * 0.12f, h * 0.8f, w * 0.12f, h * 0.72f)
+                    path.lineTo(w * 0.12f, h * 0.38f)
+                    path.quadTo(w * 0.12f, h * 0.3f, w * 0.2f, h * 0.3f)
+                    path.close()
+                    canvas.drawPath(path, strokePaint)
+                    canvas.drawCircle(w * 0.5f, h * 0.55f, w * 0.15f, strokePaint)
+                }
+                CapabilityId.AUDIO -> {
+                    rect.set(w * 0.36f, h * 0.14f, w * 0.64f, h * 0.58f)
+                    canvas.drawRoundRect(rect, w * 0.14f, w * 0.14f, strokePaint)
+                    rect.set(w * 0.22f, h * 0.30f, w * 0.78f, h * 0.70f)
+                    canvas.drawArc(rect, 0f, 180f, false, strokePaint)
+                    canvas.drawLine(w * 0.50f, h * 0.70f, w * 0.50f, h * 0.86f, strokePaint)
+                    canvas.drawLine(w * 0.34f, h * 0.86f, w * 0.66f, h * 0.86f, strokePaint)
+                }
+                CapabilityId.CONTACTS -> {
+                    canvas.drawCircle(w * 0.5f, h * 0.33f, w * 0.16f, strokePaint)
+                    path.moveTo(w * 0.2f, h * 0.82f)
+                    path.cubicTo(w * 0.2f, h * 0.58f, w * 0.8f, h * 0.58f, w * 0.8f, h * 0.82f)
+                    canvas.drawPath(path, strokePaint)
+                }
+                CapabilityId.SMS -> {
+                    path.moveTo(w * 0.2f, h * 0.18f)
+                    path.lineTo(w * 0.8f, h * 0.18f)
+                    path.quadTo(w * 0.88f, h * 0.18f, w * 0.88f, h * 0.26f)
+                    path.lineTo(w * 0.88f, h * 0.62f)
+                    path.quadTo(w * 0.88f, h * 0.7f, w * 0.8f, h * 0.7f)
+                    path.lineTo(w * 0.42f, h * 0.7f)
+                    path.lineTo(w * 0.2f, h * 0.84f)
+                    path.lineTo(w * 0.2f, h * 0.7f)
+                    path.quadTo(w * 0.12f, h * 0.7f, w * 0.12f, h * 0.62f)
+                    path.lineTo(w * 0.12f, h * 0.26f)
+                    path.quadTo(w * 0.12f, h * 0.18f, w * 0.2f, h * 0.18f)
+                    path.close()
+                    canvas.drawPath(path, strokePaint)
+                    canvas.drawLine(w * 0.31f, h * 0.38f, w * 0.69f, h * 0.38f, strokePaint)
+                    canvas.drawLine(w * 0.31f, h * 0.52f, w * 0.56f, h * 0.52f, strokePaint)
+                }
+                CapabilityId.CALLS -> {
+                    path.moveTo(w * 0.24f, h * 0.2f)
+                    path.lineTo(w * 0.37f, h * 0.2f)
+                    path.lineTo(w * 0.42f, h * 0.36f)
+                    path.lineTo(w * 0.34f, h * 0.44f)
+                    path.cubicTo(w * 0.4f, h * 0.56f, w * 0.44f, h * 0.6f, w * 0.56f, h * 0.66f)
+                    path.lineTo(w * 0.64f, h * 0.58f)
+                    path.lineTo(w * 0.8f, h * 0.63f)
+                    path.lineTo(w * 0.8f, h * 0.76f)
+                    path.cubicTo(w * 0.8f, h * 0.82f, w * 0.72f, h * 0.84f, w * 0.66f, h * 0.82f)
+                    path.cubicTo(w * 0.38f, h * 0.74f, w * 0.26f, h * 0.62f, w * 0.18f, h * 0.34f)
+                    path.cubicTo(w * 0.16f, h * 0.28f, w * 0.18f, h * 0.2f, w * 0.24f, h * 0.2f)
+                    path.close()
+                    canvas.drawPath(path, strokePaint)
+                }
+            }
+        }
+    }
 
     private class HaloBorderView(context: Context) : View(context) {
         private val dm = context.resources.displayMetrics

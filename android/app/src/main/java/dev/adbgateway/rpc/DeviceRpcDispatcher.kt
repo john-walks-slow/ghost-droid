@@ -9,6 +9,7 @@ import dev.adbgateway.aci.ActRequest
 import dev.adbgateway.adb.DeviceRegistry
 import dev.adbgateway.capabilities.CapabilitiesProvider
 import dev.adbgateway.capabilities.FileTransferHelper
+import dev.adbgateway.config.CapabilityId
 import dev.adbgateway.config.GatewayConfigStore
 import dev.adbgateway.config.PermissionId
 import dev.adbgateway.device.NotificationsHelper
@@ -145,7 +146,8 @@ class DeviceRpcDispatcher(
             overlayManager.notifyAiAction(
                 displayId = -1,
                 summary = requiredCap?.displayName ?: method,
-                showFeedback = true
+                showFeedback = true,
+                capability = requiredCap
             )
         }
 
@@ -157,7 +159,7 @@ class DeviceRpcDispatcher(
                 )
                 auditLog.add("ACI", "observe d=$displayId")
                 if (displayId == 0) {
-                    overlayManager.notifyAiAction(displayId = 0, summary = "观察屏幕", showFeedback = false)
+                    overlayManager.notifyAiAction(displayId = 0, summary = "观察屏幕", showFeedback = false, capability = CapabilityId.SCREEN_CONTROL)
                 }
                 val res = aci.observe(
                     deviceId = "local",
@@ -188,7 +190,7 @@ class DeviceRpcDispatcher(
                 val req = json.decodeFromJsonElement(ActRequest.serializer(), normalized)
                     .copy(displayId = displayId)
                 auditLog.add("ACI", "act ${req.type} d=$displayId")
-                overlayManager.notifyAiAction(displayId = displayId, summary = "执行 ${req.type}")
+                overlayManager.notifyAiAction(displayId = displayId, summary = "执行 ${req.type}", capability = CapabilityId.SCREEN_CONTROL)
                 val res = aci.act("local", req, policy)
                 json.encodeToJsonElement(res)
             }
@@ -218,7 +220,7 @@ class DeviceRpcDispatcher(
                     confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
                 )
                 auditLog.add("ACI", "type d=$displayId (${text.length} chars)")
-                overlayManager.notifyAiAction(displayId = displayId, summary = "输入文本 (${text.length}字)")
+                overlayManager.notifyAiAction(displayId = displayId, summary = "输入文本 (${text.length}字)", capability = CapabilityId.SCREEN_CONTROL)
                 val res = aci.act("local", req, policy)
                 json.encodeToJsonElement(res)
             }
@@ -239,7 +241,7 @@ class DeviceRpcDispatcher(
                     confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
                 )
                 auditLog.add("ACI", "key $keycode d=$displayId")
-                overlayManager.notifyAiAction(displayId = displayId, summary = "按键 $keycode")
+                overlayManager.notifyAiAction(displayId = displayId, summary = "按键 $keycode", capability = CapabilityId.SCREEN_CONTROL)
                 val res = aci.act("local", req, policy)
                 json.encodeToJsonElement(res)
             }
@@ -272,7 +274,7 @@ class DeviceRpcDispatcher(
                     )
                 }
                 auditLog.add("ACI", "launch ${uri ?: pkg} d=$displayId")
-                overlayManager.notifyAiAction(displayId = displayId, summary = "启动 ${uri ?: pkg}")
+                overlayManager.notifyAiAction(displayId = displayId, summary = "启动 ${uri ?: pkg}", capability = CapabilityId.SCREEN_CONTROL)
                 val res = aci.act("local", req, policy)
                 json.encodeToJsonElement(res)
             }

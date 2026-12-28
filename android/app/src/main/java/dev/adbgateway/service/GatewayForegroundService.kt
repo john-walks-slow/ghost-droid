@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
@@ -82,6 +83,7 @@ class GatewayForegroundService : Service() {
                 app.configStore.config
                     .map { Triple(it.activeChannel, it.hubWsUrl, it.lanPort) }
                     .distinctUntilChanged()
+                    .drop(1)
                     .collect {
                         if (_running.value) {
                             applyTransport(app.configStore.config.value)

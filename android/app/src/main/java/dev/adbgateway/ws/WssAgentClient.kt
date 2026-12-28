@@ -33,6 +33,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class WssState { STOPPED, CONNECTING, ONLINE, ERROR }
 
@@ -44,6 +45,7 @@ class WssAgentClient(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val socketLock = Any()
 
     val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -60,9 +62,14 @@ class WssAgentClient(
 
     private val wanted = AtomicBoolean(false)
     @Volatile private var activeSocket: WebSocket? = null
+    @Volatile private var activeEndpointKey: String? = null
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private var backoffMs: Long = 2_000L
+    private val missedPongs = AtomicInteger(0)
+
+    private fun endpointKey(cfg: GatewayConfig): String =
+        "${cfg.hubWsUrl.trim()}|${cfg.deviceToken.trim()}|${cfg.deviceName.trim()}"
 
     fun start(cfg: GatewayConfig) {
         if (!cfg.isRemoteConfigured()) {
@@ -71,39 +78,71 @@ class WssAgentClient(
             auditLog.add("WSS", "未配置 Hub 地址或密钥", isError = true)
             return
         }
-        wanted.set(true)
-        backoffMs = 2_000L
-        connectNow(cfg)
+        val key = endpointKey(cfg)
+        synchronized(socketLock) {
+            // Idempotent start: never tear down an already healthy or in-flight socket for the same endpoint
+            if (wanted.get() &&
+                activeSocket != null &&
+                activeEndpointKey == key &&
+                (_state.value == WssState.ONLINE || _state.value == WssState.CONNECTING)
+            ) {
+                return
+            }
+            wanted.set(true)
+            backoffMs = 2_000L
+            connectLocked(cfg, key)
+        }
     }
 
     fun stop() {
-        wanted.set(false)
-        reconnectJob?.cancel()
-        heartbeatJob?.cancel()
-        activeSocket?.close(1000, "User stopped")
-        activeSocket = null
-        _state.value = WssState.STOPPED
+        val toClose: WebSocket?
+        synchronized(socketLock) {
+            wanted.set(false)
+            reconnectJob?.cancel()
+            reconnectJob = null
+            heartbeatJob?.cancel()
+            heartbeatJob = null
+            toClose = activeSocket
+            activeSocket = null
+            activeEndpointKey = null
+            _state.value = WssState.STOPPED
+        }
+        toClose?.close(1000, "User stopped")
     }
 
     fun reconnectNow() {
-        if (!wanted.get()) return
-        if (_state.value == WssState.ONLINE || _state.value == WssState.CONNECTING) return
-        backoffMs = 2_000L
-        connectNow(configStore.config.value)
+        val cfg = configStore.config.value
+        synchronized(socketLock) {
+            if (!wanted.get()) return
+            if (activeSocket != null && (_state.value == WssState.ONLINE || _state.value == WssState.CONNECTING)) {
+                return
+            }
+            backoffMs = 2_000L
+            connectLocked(cfg, endpointKey(cfg))
+        }
     }
 
-    private fun connectNow(cfg: GatewayConfig) {
+    private fun connectLocked(cfg: GatewayConfig, key: String) {
         reconnectJob?.cancel()
+        reconnectJob = null
         heartbeatJob?.cancel()
-        activeSocket?.cancel()
+        heartbeatJob = null
+        val previous = activeSocket
         activeSocket = null
+        activeEndpointKey = key
+        missedPongs.set(0)
         _state.value = WssState.CONNECTING
         _lastError.value = null
 
         val req = Request.Builder().url(cfg.hubWsUrl.trim()).build()
-        activeSocket = okHttpClient.newWebSocket(req, object : WebSocketListener() {
+        val socket = okHttpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (activeSocket !== webSocket) {
+                    webSocket.close(1000, "Superseded")
+                    return
+                }
                 backoffMs = 2_000L
+                missedPongs.set(0)
                 val reg = buildJsonObject {
                     put("type", "register")
                     put("deviceId", cfg.deviceName.trim())
@@ -117,35 +156,50 @@ class WssAgentClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (activeSocket !== webSocket) return
                 scope.launch { handleInbound(webSocket, text) }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (activeSocket !== webSocket) return
                 webSocket.close(1000, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                heartbeatJob?.cancel()
-                if (activeSocket === webSocket) activeSocket = null
-                if (code == 4003) {
-                    _state.value = WssState.ERROR
-                    _lastError.value = "密钥无效"
-                    auditLog.add("WSS", "Hub 拒绝连接：密钥无效", isError = true)
-                    wanted.set(false)
-                    return
+                synchronized(socketLock) {
+                    // Critical: ignore callbacks from stale/replaced sockets so they never kill the active connection
+                    if (activeSocket !== webSocket) return
+                    heartbeatJob?.cancel()
+                    heartbeatJob = null
+                    activeSocket = null
+                    if (code == 4003) {
+                        _state.value = WssState.ERROR
+                        _lastError.value = "密钥无效"
+                        auditLog.add("WSS", "Hub 拒绝连接：密钥无效", isError = true)
+                        wanted.set(false)
+                        return
+                    }
+                    scheduleReconnectLocked("Closed ($code)")
                 }
-                scheduleReconnect("Closed ($code)")
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                heartbeatJob?.cancel()
-                if (activeSocket === webSocket) activeSocket = null
-                scheduleReconnect(t.message ?: t.javaClass.simpleName)
+                synchronized(socketLock) {
+                    // Critical: ignore failures from stale/cancelled sockets so they never trigger a reconnect loop
+                    if (activeSocket !== webSocket) return
+                    heartbeatJob?.cancel()
+                    heartbeatJob = null
+                    activeSocket = null
+                    scheduleReconnectLocked(t.message ?: t.javaClass.simpleName)
+                }
             }
         })
+        activeSocket = socket
+        // Cancel previous socket AFTER assigning the new activeSocket so its async onFailure is cleanly ignored
+        previous?.cancel()
     }
 
-    private fun scheduleReconnect(reason: String) {
+    private fun scheduleReconnectLocked(reason: String) {
         if (!wanted.get()) {
             _state.value = WssState.STOPPED
             return
@@ -158,28 +212,49 @@ class WssAgentClient(
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(delayMs)
-            if (wanted.get()) connectNow(configStore.config.value)
+            val cfg = configStore.config.value
+            synchronized(socketLock) {
+                if (wanted.get() && activeSocket == null) {
+                    connectLocked(cfg, endpointKey(cfg))
+                }
+            }
         }
     }
 
     private fun startHeartbeat(webSocket: WebSocket) {
-        heartbeatJob?.cancel()
-        heartbeatJob = scope.launch {
-            while (isActive && activeSocket === webSocket) {
-                delay(25_000L)
-                val ping = buildJsonObject {
-                    put("type", "ping")
-                    put("shizukuConnected", shizuku.state.value == ShizukuState.CONNECTED)
+        synchronized(socketLock) {
+            if (activeSocket !== webSocket) return
+            heartbeatJob?.cancel()
+            missedPongs.set(0)
+            heartbeatJob = scope.launch {
+                while (isActive && activeSocket === webSocket) {
+                    delay(25_000L)
+                    if (activeSocket !== webSocket) break
+                    if (missedPongs.incrementAndGet() > 2) {
+                        auditLog.add("WSS", "心跳超时（50s 未收到 pong），正在重连", isError = true)
+                        webSocket.cancel()
+                        break
+                    }
+                    val ping = buildJsonObject {
+                        put("type", "ping")
+                        put("shizukuConnected", shizuku.state.value == ShizukuState.CONNECTED)
+                    }
+                    val sent = webSocket.send(ping.toString())
+                    if (!sent) {
+                        webSocket.cancel()
+                        break
+                    }
                 }
-                webSocket.send(ping.toString())
             }
         }
     }
 
     private suspend fun handleInbound(ws: WebSocket, raw: String) {
+        if (activeSocket !== ws) return
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
         when (obj["type"]?.jsonPrimitive?.contentOrNull) {
             "registered" -> {
+                if (activeSocket !== ws) return
                 _state.value = WssState.ONLINE
                 _lastError.value = null
                 val devId = obj["deviceId"]?.jsonPrimitive?.contentOrNull ?: configStore.config.value.deviceName
@@ -191,7 +266,9 @@ class WssAgentClient(
                 _lastError.value = msg
                 auditLog.add("WSS", msg, isError = true)
             }
-            "pong" -> Unit
+            "pong" -> {
+                missedPongs.set(0)
+            }
             "rpc_req" -> {
                 val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return
                 val method = obj["method"]?.jsonPrimitive?.contentOrNull ?: ""
