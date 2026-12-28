@@ -384,4 +384,161 @@ object GhostVectors {
             }
         }.build()
     }
+
+    val Api: ImageVector by lazy {
+        ImageVector.Builder("Api", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(8f, 7f); lineTo(3f, 12f); lineTo(8f, 17f)
+                moveTo(16f, 7f); lineTo(21f, 12f); lineTo(16f, 17f)
+                moveTo(13.5f, 5f); lineTo(10.5f, 19f)
+            }
+        }.build()
+    }
+
+    val Extension: ImageVector by lazy {
+        ImageVector.Builder("Extension", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 4f); horizontalLineTo(10f); verticalLineTo(10f); horizontalLineTo(4f); close()
+                moveTo(14f, 4f); horizontalLineTo(20f); verticalLineTo(10f); horizontalLineTo(14f); close()
+                moveTo(4f, 14f); horizontalLineTo(10f); verticalLineTo(20f); horizontalLineTo(4f); close()
+                moveTo(14f, 14f); horizontalLineTo(20f); verticalLineTo(20f); horizontalLineTo(14f); close()
+            }
+        }.build()
+    }
+
+    val Link: ImageVector by lazy {
+        ImageVector.Builder("Link", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(10f, 13f)
+                curveTo(10.4f, 13.6f, 11.1f, 14f, 12f, 14f)
+                curveTo(13.7f, 14f, 15f, 12.7f, 15f, 11f)
+                verticalLineTo(7f)
+                curveTo(15f, 5.3f, 13.7f, 4f, 12f, 4f)
+                curveTo(10.3f, 4f, 9f, 5.3f, 9f, 7f)
+                moveTo(14f, 11f)
+                curveTo(13.6f, 10.4f, 12.9f, 10f, 12f, 10f)
+                curveTo(10.3f, 10f, 9f, 11.3f, 9f, 13f)
+                verticalLineTo(17f)
+                curveTo(9f, 18.7f, 10.3f, 20f, 12f, 20f)
+                curveTo(13.7f, 20f, 15f, 18.7f, 15f, 17f)
+            }
+        }.build()
+    }
+
+    val Tune: ImageVector by lazy {
+        ImageVector.Builder("Tune", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 6f); horizontalLineTo(11f)
+                moveTo(15f, 6f); horizontalLineTo(20f)
+                moveTo(13f, 4f); verticalLineTo(8f)
+                moveTo(4f, 12f); horizontalLineTo(7f)
+                moveTo(11f, 12f); horizontalLineTo(20f)
+                moveTo(9f, 10f); verticalLineTo(14f)
+                moveTo(4f, 18f); horizontalLineTo(14f)
+                moveTo(18f, 18f); horizontalLineTo(20f)
+                moveTo(16f, 16f); verticalLineTo(20f)
+            }
+        }.build()
+    }
+
+    val Pause: ImageVector by lazy {
+        ImageVector.Builder("Pause", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(7f, 5f); horizontalLineTo(10.5f); verticalLineTo(19f); horizontalLineTo(7f); close()
+                moveTo(13.5f, 5f); horizontalLineTo(17f); verticalLineTo(19f); horizontalLineTo(13.5f); close()
+            }
+        }.build()
+    }
+
+    val Terminal: ImageVector by lazy {
+        ImageVector.Builder("Terminal", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 5f); horizontalLineTo(20f); verticalLineTo(19f); horizontalLineTo(4f); close()
+                moveTo(8f, 9f); lineTo(11f, 12f); lineTo(8f, 15f)
+                moveTo(13f, 15f); horizontalLineTo(16.5f)
+            }
+        }.build()
+    }
+
+    val Shield: ImageVector by lazy {
+        ImageVector.Builder("Shield", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 3f)
+                lineTo(19f, 6f)
+                verticalLineTo(11.5f)
+                curveTo(19f, 16f, 16f, 19.6f, 12f, 21f)
+                curveTo(8f, 19.6f, 5f, 16f, 5f, 11.5f)
+                verticalLineTo(6f)
+                close()
+            }
+        }.build()
+    }
+
+    val Download: ImageVector by lazy {
+        ImageVector.Builder("Download", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 4f); verticalLineTo(15f)
+                moveTo(7.5f, 10.5f); lineTo(12f, 15f); lineTo(16.5f, 10.5f)
+                moveTo(5f, 19f); horizontalLineTo(19f)
+            }
+        }.build()
+    }
+
+    val OpenInNew: ImageVector by lazy {
+        ImageVector.Builder("OpenInNew", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(14f, 4f); horizontalLineTo(20f); verticalLineTo(10f)
+                moveTo(10f, 14f); lineTo(20f, 4f)
+                moveTo(19f, 14f); verticalLineTo(19f); horizontalLineTo(5f); verticalLineTo(5f); horizontalLineTo(10f)
+            }
+        }.build()
+    }
 }

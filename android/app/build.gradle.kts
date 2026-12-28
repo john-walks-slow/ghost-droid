@@ -14,8 +14,8 @@ android {
         applicationId = "dev.adbgateway"
         minSdk = 29
         targetSdk = 35
-        versionCode = 70
-        versionName = "0.7.0"
+        versionCode = 80
+        versionName = "0.8.0"
     }
 
     buildTypes {
@@ -68,6 +68,6 @@ dependencies {
     implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
 
-    // Native Reverse WebSocket client (replaces bundled frpc + Ktor HTTP server)
+    // Native Reverse WebSocket client
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

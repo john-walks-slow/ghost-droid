@@ -38,11 +38,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.ui.onboarding.OnboardingScreen
-import dev.adbgateway.ui.screens.ApiConfigScreen
 import dev.adbgateway.ui.screens.AppFunctionsScreen
+import dev.adbgateway.ui.screens.CapabilitiesScreen
+import dev.adbgateway.ui.screens.ConnectScreen
 import dev.adbgateway.ui.screens.DisplayScreen
 import dev.adbgateway.ui.screens.HomeScreen
 import dev.adbgateway.ui.screens.LanConfigScreen
+import dev.adbgateway.ui.screens.PermissionsScreen
 import dev.adbgateway.ui.screens.RemoteConfigScreen
 import dev.adbgateway.ui.screens.SettingsScreen
 import dev.adbgateway.ui.theme.DisplayTabIcon
@@ -50,9 +52,11 @@ import dev.adbgateway.ui.theme.GhostTheme
 
 private enum class ActiveSubPage {
     NONE,
+    CONNECT,
     LAN_CONFIG,
     REMOTE_CONFIG,
-    API_CONFIG,
+    PERMISSIONS,
+    CAPABILITIES,
     APP_FUNCTIONS
 }
 
@@ -85,9 +89,9 @@ class MainActivity : ComponentActivity() {
     private fun handlePairingDeepLink(intent: Intent?) {
         intent?.dataString?.takeIf { it.startsWith("adbgw://pair") }?.let { uri ->
             AdbGatewayApp.instance.configStore.importFromPairingText(uri).onSuccess {
-                Toast.makeText(this, "已导入配对配置: ${it.deviceName}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "已导入配置", Toast.LENGTH_SHORT).show()
             }.onFailure { err ->
-                Toast.makeText(this, err.message ?: "配对链接无效", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, err.message ?: "链接无效", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -101,7 +105,6 @@ private fun GhostDroidRoot() {
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var forceOnboarding by remember { mutableStateOf(false) }
-    var autoExpandLogs by remember { mutableStateOf(false) }
     var activeSubPage by remember { mutableStateOf(ActiveSubPage.NONE) }
 
     val showOnboarding = forceOnboarding || !cfg.onboardingCompleted
@@ -134,16 +137,14 @@ private fun GhostDroidRoot() {
                             NavigationBarItem(
                                 selected = selectedTab == 0,
                                 onClick = { selectedTab = 0 },
-                                icon = { Icon(Icons.Rounded.Home, contentDescription = "总览") },
-                                label = { Text("总览") }
+                                icon = { Icon(Icons.Rounded.Home, contentDescription = "主页") },
+                                label = { Text("主页") }
                             )
 
                             NavigationBarItem(
                                 selected = selectedTab == 1,
                                 onClick = { selectedTab = 1 },
-                                icon = {
-                                    DisplayTabIcon(color = LocalContentColor.current)
-                                },
+                                icon = { DisplayTabIcon(color = LocalContentColor.current) },
                                 label = { Text("虚拟屏") }
                             )
 
@@ -163,6 +164,11 @@ private fun GhostDroidRoot() {
                         .padding(pad)
                 ) {
                     when (activeSubPage) {
+                        ActiveSubPage.CONNECT -> ConnectScreen(
+                            snackbarHostState = snackbarHostState,
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
+                        )
+
                         ActiveSubPage.LAN_CONFIG -> LanConfigScreen(
                             snackbarHostState = snackbarHostState,
                             onBack = { activeSubPage = ActiveSubPage.NONE }
@@ -173,8 +179,14 @@ private fun GhostDroidRoot() {
                             onBack = { activeSubPage = ActiveSubPage.NONE }
                         )
 
-                        ActiveSubPage.API_CONFIG -> ApiConfigScreen(
+                        ActiveSubPage.PERMISSIONS -> PermissionsScreen(
                             snackbarHostState = snackbarHostState,
+                            onBack = { activeSubPage = ActiveSubPage.NONE }
+                        )
+
+                        ActiveSubPage.CAPABILITIES -> CapabilitiesScreen(
+                            snackbarHostState = snackbarHostState,
+                            onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
                             onBack = { activeSubPage = ActiveSubPage.NONE }
                         )
 
@@ -192,22 +204,20 @@ private fun GhostDroidRoot() {
                                 when (tab) {
                                     0 -> HomeScreen(
                                         snackbarHostState = snackbarHostState,
-                                        onNavigateToDisplay = { selectedTab = 1 },
-                                        onNavigateToCapabilities = { selectedTab = 2 },
-                                        onNavigateToAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
+                                        onOpenConnect = { activeSubPage = ActiveSubPage.CONNECT },
                                         onOpenLanConfig = { activeSubPage = ActiveSubPage.LAN_CONFIG },
                                         onOpenRemoteConfig = { activeSubPage = ActiveSubPage.REMOTE_CONFIG },
-                                        onOpenApiConfig = { activeSubPage = ActiveSubPage.API_CONFIG }
+                                        onOpenPermissions = { activeSubPage = ActiveSubPage.PERMISSIONS },
+                                        onOpenCapabilities = { activeSubPage = ActiveSubPage.CAPABILITIES }
                                     )
 
                                     1 -> DisplayScreen(snackbarHostState = snackbarHostState)
 
                                     else -> SettingsScreen(
                                         snackbarHostState = snackbarHostState,
-                                        autoExpandLogs = autoExpandLogs,
-                                        onLogsExpandedConsumed = { autoExpandLogs = false },
+                                        onOpenPermissions = { activeSubPage = ActiveSubPage.PERMISSIONS },
+                                        onOpenCapabilities = { activeSubPage = ActiveSubPage.CAPABILITIES },
                                         onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
-                                        onOpenApiConfig = { activeSubPage = ActiveSubPage.API_CONFIG },
                                         onReopenOnboarding = { forceOnboarding = true }
                                     )
                                 }

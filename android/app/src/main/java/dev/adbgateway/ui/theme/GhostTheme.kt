@@ -372,7 +372,28 @@ fun NavRecentsIcon(color: Color, modifier: Modifier = Modifier.size(18.dp)) {
 fun ghostSuccessColor(): Color = if (isSystemInDarkTheme()) Color(0xFF81C784) else Color(0xFF2E7D32)
 
 @Composable
-fun ghostWarningColor(): Color = if (isSystemInDarkTheme()) Color(0xFFFFB74D) else Color(0xFFB26A00)
+fun ghostWarningColor(): Color = if (isSystemInDarkTheme()) Color(0xFFFFB95C) else Color(0xFF8C5000)
+
+@Composable
+fun ghostOnWarningColor(): Color = if (isSystemInDarkTheme()) Color(0xFF482900) else Color(0xFFFFFFFF)
+
+@Composable
+fun ghostWarningContainer(): Color = if (isSystemInDarkTheme()) Color(0xFF543305) else Color(0xFFFFEBCC)
+
+@Composable
+fun ghostOnWarningContainer(): Color = if (isSystemInDarkTheme()) Color(0xFFFFDFB3) else Color(0xFF381E00)
+
+@Composable
+fun ghostRunningGreen(): Color = if (isSystemInDarkTheme()) Color(0xFF34B379) else Color(0xFF1E8E5A)
+
+@Composable
+fun ghostOnRunningGreen(): Color = if (isSystemInDarkTheme()) Color(0xFF002112) else Color(0xFFFFFFFF)
+
+@Composable
+fun ghostRunningContainer(): Color = if (isSystemInDarkTheme()) Color(0xFF0B462B) else Color(0xFFD3F5E3)
+
+@Composable
+fun ghostOnRunningContainer(): Color = if (isSystemInDarkTheme()) Color(0xFFB5F2D2) else Color(0xFF063B22)
 
 fun copyToClipboard(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

@@ -33,6 +33,8 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 
 enum class WssState { STOPPED, CONNECTING, ONLINE, ERROR }
 
@@ -44,9 +46,15 @@ class WssAgentClient(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    // Disable OkHttp RFC 6455 protocol pingInterval (which kills sockets on 15s VPN micro-stalls).
+    // Instead use Cloudflare-native application-level {"type":"ping"} heartbeats + generous pong watchdog.
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .pingInterval(15, TimeUnit.SECONDS)
+        .pingInterval(0, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val _state = MutableStateFlow(WssState.STOPPED)
@@ -56,20 +64,21 @@ class WssAgentClient(
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
     private val wanted = AtomicBoolean(false)
+    private val lastInboundAtMs = AtomicLong(0L)
     @Volatile private var activeSocket: WebSocket? = null
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
-    private var backoffMs: Long = 1_000L
+    private var backoffMs: Long = 2_000L
 
     fun start(cfg: GatewayConfig) {
         if (!cfg.isRemoteConfigured()) {
-            _lastError.value = "请先粘贴配对码或填写 Hub WSS 地址与 Token"
+            _lastError.value = "未配置远程中继"
             _state.value = WssState.ERROR
-            auditLog.add("WSS", "未配置 Hub 地址或 Token，无法连接", isError = true)
+            auditLog.add("WSS", "未配置 Hub 地址或密钥", isError = true)
             return
         }
         wanted.set(true)
-        backoffMs = 1_000L
+        backoffMs = 2_000L
         connectNow(cfg)
     }
 
@@ -86,7 +95,7 @@ class WssAgentClient(
         if (!wanted.get()) return
         // Avoid killing a healthy or in-flight connection when VPN/Clash triggers Android NetworkCallback.onAvailable
         if (_state.value == WssState.ONLINE || _state.value == WssState.CONNECTING) return
-        backoffMs = 1_000L
+        backoffMs = 2_000L
         connectNow(configStore.config.value)
     }
 
@@ -101,7 +110,8 @@ class WssAgentClient(
         val req = Request.Builder().url(cfg.hubWsUrl.trim()).build()
         activeSocket = okHttpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                backoffMs = 1_000L
+                backoffMs = 2_000L
+                lastInboundAtMs.set(System.currentTimeMillis())
                 val reg = buildJsonObject {
                     put("type", "register")
                     put("deviceId", cfg.deviceName.trim())
@@ -115,6 +125,7 @@ class WssAgentClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                lastInboundAtMs.set(System.currentTimeMillis())
                 scope.launch { handleInbound(webSocket, text) }
             }
 
@@ -127,12 +138,12 @@ class WssAgentClient(
                 if (activeSocket === webSocket) activeSocket = null
                 if (code == 4003) {
                     _state.value = WssState.ERROR
-                    _lastError.value = "Token 鉴权失败 (4003)"
-                    auditLog.add("WSS", "Hub 拒绝连接：Token 无效", isError = true)
+                    _lastError.value = "密钥无效"
+                    auditLog.add("WSS", "Hub 拒绝连接：密钥无效", isError = true)
                     wanted.set(false)
                     return
                 }
-                scheduleReconnect("Closed ($code): $reason")
+                scheduleReconnect("Closed ($code)")
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -150,7 +161,8 @@ class WssAgentClient(
         }
         _state.value = WssState.CONNECTING
         _lastError.value = reason
-        val delayMs = backoffMs
+        val jitterMs = Random.nextLong(250L, 1_500L)
+        val delayMs = backoffMs + jitterMs
         backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
         auditLog.add("WSS", "连接断开 ($reason)，${delayMs / 1000}s 后重连", isError = true)
         reconnectJob?.cancel()
@@ -162,14 +174,25 @@ class WssAgentClient(
 
     private fun startHeartbeat(webSocket: WebSocket) {
         heartbeatJob?.cancel()
+        lastInboundAtMs.set(System.currentTimeMillis())
         heartbeatJob = scope.launch {
             while (isActive && activeSocket === webSocket) {
-                delay(15_000L)
+                delay(HEARTBEAT_INTERVAL_MS)
+                if (activeSocket !== webSocket) break
+                val silentMs = System.currentTimeMillis() - lastInboundAtMs.get()
+                if (silentMs > STALE_TIMEOUT_MS) {
+                    auditLog.add("WSS", "心跳超时 (${silentMs / 1000}s)，触发重连", isError = true)
+                    webSocket.cancel()
+                    break
+                }
                 val ping = buildJsonObject {
                     put("type", "ping")
                     put("shizukuConnected", shizuku.state.value == ShizukuState.CONNECTED)
                 }
-                webSocket.send(ping.toString())
+                if (!webSocket.send(ping.toString())) {
+                    webSocket.cancel()
+                    break
+                }
             }
         }
     }
@@ -181,7 +204,7 @@ class WssAgentClient(
                 _state.value = WssState.ONLINE
                 _lastError.value = null
                 val devId = obj["deviceId"]?.jsonPrimitive?.contentOrNull ?: configStore.config.value.deviceName
-                auditLog.add("WSS", "已上线 Hub · 设备名: $devId")
+                auditLog.add("WSS", "已上线 Hub · $devId")
                 startHeartbeat(ws)
             }
             "error" -> {
@@ -252,5 +275,10 @@ class WssAgentClient(
             }
             ws.send(errResp.toString())
         }
+    }
+
+    companion object {
+        private const val HEARTBEAT_INTERVAL_MS = 25_000L
+        private const val STALE_TIMEOUT_MS = 65_000L
     }
 }

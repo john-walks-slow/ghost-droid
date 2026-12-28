@@ -17,11 +17,12 @@ data class GatewayConfig(
     val deviceToken: String = "",
     val autoStartOnBoot: Boolean = false,
     @Deprecated("Replaced by capabilities matrix in v0.4.1; kept for legacy JSON deserialization")
-    val guardrailPolicy: String = "off", // off | standard | strict
+    val guardrailPolicy: String = "off",
     val capabilities: CapabilityToggles = CapabilityToggles(),
     val apiServerEnabled: Boolean = false,
     val apiCapabilities: CapabilityToggles = CapabilityToggles.allEnabled(),
-    val lanEnabled: Boolean = false,
+    val activeChannel: String = CHANNEL_LAN, // "lan" | "remote"
+    val lanEnabled: Boolean = true,
     val remoteEnabled: Boolean = false,
     val lanPort: Int = 8765,
     val lanToken: String = "",
@@ -31,14 +32,27 @@ data class GatewayConfig(
     val actionFeedbackEnabled: Boolean = true,
     val allowedFileRoots: List<String> = listOf("/sdcard/Download", "/sdcard/Pictures", "/sdcard/Documents")
 ) {
+    fun isLanMode(): Boolean = activeChannel != CHANNEL_REMOTE
+
+    fun isRemoteMode(): Boolean = activeChannel == CHANNEL_REMOTE
+
     fun isRemoteConfigured(): Boolean =
         (hubWsUrl.startsWith("ws://") || hubWsUrl.startsWith("wss://")) &&
             deviceName.isNotBlank() &&
             deviceToken.isNotBlank()
 
-    fun shouldRunLanSocket(): Boolean = lanEnabled || apiServerEnabled
+    fun shouldRunLanSocket(): Boolean = isLanMode()
 
-    fun isConfigured(): Boolean = (remoteEnabled && isRemoteConfigured()) || lanEnabled || apiServerEnabled
+    fun isConfigured(): Boolean = isLanMode() || isRemoteConfigured()
+
+    fun withChannel(channel: String): GatewayConfig {
+        val normalized = if (channel == CHANNEL_REMOTE) CHANNEL_REMOTE else CHANNEL_LAN
+        return copy(
+            activeChannel = normalized,
+            lanEnabled = normalized == CHANNEL_LAN,
+            remoteEnabled = normalized == CHANNEL_REMOTE
+        )
+    }
 
     fun toPairingUri(): String =
         Uri.Builder()
@@ -50,6 +64,11 @@ data class GatewayConfig(
             .appendQueryParameter("name", deviceName.trim())
             .build()
             .toString()
+
+    companion object {
+        const val CHANNEL_LAN = "lan"
+        const val CHANNEL_REMOTE = "remote"
+    }
 }
 
 class GatewayConfigStore(context: Context) {
@@ -81,6 +100,15 @@ class GatewayConfigStore(context: Context) {
         if (updated.lanToken.isBlank()) {
             updated = updated.copy(lanToken = generateLanToken())
         }
+        // Migrate legacy dual-toggle configs cleanly to single-choice activeChannel
+        if (raw != null && !raw.contains("\"activeChannel\"")) {
+            val migrated = if (updated.remoteEnabled && !updated.lanEnabled) {
+                GatewayConfig.CHANNEL_REMOTE
+            } else {
+                GatewayConfig.CHANNEL_LAN
+            }
+            updated = updated.withChannel(migrated)
+        }
         if (raw == null || updated != parsed) {
             prefs.edit().putString("config_json", json.encodeToString(updated)).apply()
         }
@@ -90,6 +118,12 @@ class GatewayConfigStore(context: Context) {
     fun save(updated: GatewayConfig) {
         prefs.edit().putString("config_json", json.encodeToString(updated)).apply()
         _config.value = updated
+    }
+
+    fun setActiveChannel(channel: String): GatewayConfig {
+        val updated = _config.value.withChannel(channel)
+        save(updated)
+        return updated
     }
 
     fun setCapability(id: CapabilityId, enabled: Boolean): GatewayConfig {
@@ -150,13 +184,13 @@ class GatewayConfigStore(context: Context) {
         return runCatching {
             val uri = Uri.parse(trimmed)
             require(uri.scheme == "adbgw" && uri.host == "pair") {
-                "无效配对码：请粘贴 adbgw://pair?v=1&hub=...&token=...&name=..."
+                "无效配对链接"
             }
             val hub = uri.getQueryParameter("hub")?.trim().orEmpty()
             val token = uri.getQueryParameter("token")?.trim().orEmpty()
             val name = uri.getQueryParameter("name")?.trim().orEmpty().ifBlank { _config.value.deviceName }
-            require(hub.startsWith("ws://") || hub.startsWith("wss://")) { "配对码缺少有效的 ws:// 或 wss:// Hub 地址" }
-            require(token.isNotBlank()) { "配对码缺少 token" }
+            require(hub.startsWith("ws://") || hub.startsWith("wss://")) { "缺少有效的 Hub 地址" }
+            require(token.isNotBlank()) { "缺少密钥" }
             val updated = _config.value.copy(hubWsUrl = hub, deviceToken = token, deviceName = name)
             save(updated)
             updated

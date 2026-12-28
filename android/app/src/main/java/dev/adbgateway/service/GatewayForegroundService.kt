@@ -1,7 +1,6 @@
 package dev.adbgateway.service
 
 import android.Manifest
-import android.content.pm.PackageManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -18,7 +18,9 @@ import android.os.Build
 import android.os.IBinder
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.R
+import dev.adbgateway.config.GatewayConfig
 import dev.adbgateway.ui.MainActivity
+import dev.adbgateway.ws.WssState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,6 +29,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
@@ -37,6 +41,7 @@ class GatewayForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var observersStarted = false
 
     override fun onCreate() {
         super.onCreate()
@@ -49,7 +54,7 @@ class GatewayForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val notif = buildNotification("Starting GhostDroid...")
+        val notif = buildNotification("正在启动")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {
@@ -62,43 +67,66 @@ class GatewayForegroundService : Service() {
     private fun startGateway() {
         val app = AdbGatewayApp.instance
         val cfg = app.configStore.config.value
+        if (!_running.value) {
+            _startedAtMs.value = System.currentTimeMillis()
+        }
         _running.value = true
         activeServiceRef = WeakReference(this)
 
-        scope.launch(Dispatchers.IO) {
-            app.shizukuManager.refreshState()
-            if (cfg.remoteEnabled && cfg.isRemoteConfigured()) {
-                app.wssClient.start(cfg)
-            } else {
-                app.wssClient.stop()
-            }
-            if (cfg.shouldRunLanSocket()) {
-                app.lanMcpServer.start(cfg)
-            } else {
-                app.lanMcpServer.stop()
-            }
-        }
+        applyTransport(cfg)
         registerNetworkCallback()
 
-        scope.launch {
-            app.configStore.config.collect { c ->
-                if (!c.remoteEnabled) {
-                    app.wssClient.stop()
+        if (!observersStarted) {
+            observersStarted = true
+            scope.launch {
+                app.configStore.config
+                    .map { Triple(it.activeChannel, it.hubWsUrl, it.lanPort) }
+                    .distinctUntilChanged()
+                    .collect {
+                        if (_running.value) {
+                            applyTransport(app.configStore.config.value)
+                        }
+                    }
+            }
+
+            scope.launch {
+                combine(
+                    app.wssClient.state,
+                    app.lanMcpServer.status,
+                    app.configStore.config
+                ) { wss, lan, c ->
+                    if (c.isRemoteMode()) {
+                        when (wss) {
+                            WssState.ONLINE -> "运行中 · 远程中继"
+                            WssState.CONNECTING -> "重连中 · 远程中继"
+                            WssState.ERROR -> "远程中继连接异常"
+                            WssState.STOPPED -> "远程中继已停止"
+                        }
+                    } else {
+                        "运行中 · ${lan.ipAddress.ifBlank { "局域网" }}:${c.lanPort}"
+                    }
+                }.collect { summary ->
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm.notify(NOTIFICATION_ID, buildNotification(summary))
                 }
             }
         }
+    }
 
-        scope.launch {
-            combine(
-                app.shizukuManager.state,
-                app.wssClient.state,
-                app.lanMcpServer.status,
-                app.configStore.config
-            ) { shizuku, wss, lan, c ->
-                "${c.deviceName} · Shizuku: ${shizuku.name} · Hub: ${wss.name} · LAN: ${lan.state.name}"
-            }.collect { summary ->
-                val nm = getSystemService(NotificationManager::class.java)
-                nm.notify(NOTIFICATION_ID, buildNotification(summary))
+    private fun applyTransport(cfg: GatewayConfig) {
+        val app = AdbGatewayApp.instance
+        scope.launch(Dispatchers.IO) {
+            app.shizukuManager.refreshState()
+            if (cfg.isRemoteMode()) {
+                app.lanMcpServer.stop()
+                if (cfg.isRemoteConfigured()) {
+                    app.wssClient.start(cfg)
+                } else {
+                    app.wssClient.stop()
+                }
+            } else {
+                app.wssClient.stop()
+                app.lanMcpServer.start(cfg)
             }
         }
     }
@@ -111,7 +139,8 @@ class GatewayForegroundService : Service() {
         runCatching { app.overlayManager.hideAll() }
         activeServiceRef = null
         _running.value = false
-        app.auditLog.add("SYS", "Gateway stopped")
+        _startedAtMs.value = 0L
+        app.auditLog.add("SYS", "服务已停止")
     }
 
     private fun registerNetworkCallback() {
@@ -124,7 +153,7 @@ class GatewayForegroundService : Service() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val app = AdbGatewayApp.instance
-                if (app.configStore.config.value.remoteEnabled) {
+                if (_running.value && app.configStore.config.value.isRemoteMode()) {
                     app.wssClient.reconnectNow()
                 }
             }
@@ -144,7 +173,7 @@ class GatewayForegroundService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "GhostDroid Service",
+            "GhostDroid",
             NotificationManager.IMPORTANCE_LOW
         )
         nm.createNotificationChannel(channel)
@@ -159,11 +188,11 @@ class GatewayForegroundService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_gateway)
-            .setContentTitle("GhostDroid v0.4.0")
+            .setContentTitle("GhostDroid")
             .setContentText(statusText)
             .setOngoing(true)
             .setContentIntent(openIntent)
-            .addAction(Notification.Action.Builder(null, "Stop", stopIntent).build())
+            .addAction(Notification.Action.Builder(null, "停止", stopIntent).build())
             .build()
     }
 
@@ -177,7 +206,7 @@ class GatewayForegroundService : Service() {
 
     internal fun promoteForegroundTypes(types: Int) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, buildNotification("GhostDroid active"), types)
+            startForeground(NOTIFICATION_ID, buildNotification("运行中"), types)
         }
     }
 
@@ -190,6 +219,9 @@ class GatewayForegroundService : Service() {
         private val _running = MutableStateFlow(false)
         val running: StateFlow<Boolean> = _running.asStateFlow()
 
+        private val _startedAtMs = MutableStateFlow(0L)
+        val startedAtMs: StateFlow<Long> = _startedAtMs.asStateFlow()
+
         fun start(context: Context) {
             context.startForegroundService(Intent(context, GatewayForegroundService::class.java))
         }
@@ -199,7 +231,6 @@ class GatewayForegroundService : Service() {
         }
     }
 }
-
 
 /**
  * Android 14/15/16-safe dynamic foreground service type lease for temporary camera/mic operations.
