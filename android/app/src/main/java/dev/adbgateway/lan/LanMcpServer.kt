@@ -8,6 +8,7 @@ import dev.adbgateway.config.CapabilityId
 import dev.adbgateway.config.GatewayConfig
 import dev.adbgateway.log.AuditLogStore
 import dev.adbgateway.rpc.DeviceRpcDispatcher
+import dev.adbgateway.rpc.RpcSurface
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -196,7 +197,7 @@ class LanMcpServer(
 
                 val cfg = activeConfig
                 when {
-                    method == "OPTIONS" && (path == "/mcp" || path == "/files") -> {
+                    method == "OPTIONS" && (path == "/mcp" || path == "/files" || path.startsWith("/api/v1/")) -> {
                         writeResponse(output, 204, "No Content", "text/plain", ByteArray(0), cors = true)
                     }
                     method == "GET" && path == "/health" -> {
@@ -204,11 +205,75 @@ class LanMcpServer(
                             put("ok", true)
                             put("mode", "lan_direct")
                             put("device_name", cfg?.deviceName ?: "android")
-                            put("version", "0.6.1")
+                            put("version", "0.7.0")
+                            put("api_enabled", cfg?.apiServerEnabled == true)
+                            put("mcp_enabled", cfg?.lanEnabled == true)
                         }.toString()
                         writeResponse(output, 200, "OK", "application/json; charset=utf-8", resp.toByteArray(Charsets.UTF_8), cors = true)
                     }
-                    method == "POST" && path == "/mcp" -> {
+                    method == "GET" && path == "/api/v1/health" -> {
+                        val resp = buildJsonObject {
+                            put("ok", true)
+                            put("service", "ghostdroid-lan")
+                            put("version", "0.7.0")
+                            put("api_enabled", cfg?.apiServerEnabled == true)
+                            put("mcp_enabled", cfg?.lanEnabled == true)
+                        }.toString()
+                        writeResponse(output, 200, "OK", "application/json; charset=utf-8", resp.toByteArray(Charsets.UTF_8), cors = true)
+                    }
+                    method == "GET" && path == "/api/v1/tools" -> {
+                        if (!isAuthorized(headers, cfg)) {
+                            writeUnauthorized(output)
+                            return
+                        }
+                        if (cfg == null || !cfg.apiServerEnabled) {
+                            writeApiDisabled(output)
+                            return
+                        }
+                        val resp = buildJsonObject {
+                            put("ok", true)
+                            put("tools", dispatcher.listMcpToolDefinitions(RpcSurface.REST_API))
+                        }.toString()
+                        writeResponse(output, 200, "OK", "application/json; charset=utf-8", resp.toByteArray(Charsets.UTF_8), cors = true)
+                    }
+                    method == "POST" && path.startsWith("/api/v1/tools/") -> {
+                        if (!isAuthorized(headers, cfg)) {
+                            writeUnauthorized(output)
+                            return
+                        }
+                        if (cfg == null || !cfg.apiServerEnabled) {
+                            writeApiDisabled(output)
+                            return
+                        }
+                        val rawToolName = path.removePrefix("/api/v1/tools/")
+                        val toolName = runCatching { URLDecoder.decode(rawToolName, "UTF-8") }.getOrDefault(rawToolName).trim()
+                        if (toolName.isEmpty() || toolName.contains('/')) {
+                            val err = buildJsonObject {
+                                put("ok", false)
+                                putJsonObject("error") {
+                                    put("code", "INVALID_TOOL_NAME")
+                                    put("message", "Invalid tool name in path.")
+                                }
+                            }.toString()
+                            writeResponse(output, 400, "Bad Request", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+                            return
+                        }
+                        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 10 * 1024 * 1024) ?: 0
+                        val bodyBytes = if (contentLength > 0) readExactBytes(input, contentLength) else ByteArray(0)
+                        val bodyStr = String(bodyBytes, Charsets.UTF_8)
+                        handleRestToolCall(output, toolName, bodyStr)
+                    }
+                    (method == "POST" || method == "GET" || method == "DELETE") && path == "/mcp" -> {
+                        if (cfg == null || !cfg.lanEnabled) {
+                            val err = buildJsonObject { put("error", "LAN MCP endpoint is disabled") }.toString()
+                            writeResponse(output, 503, "Service Unavailable", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+                            return
+                        }
+                        if (method != "POST") {
+                            val err = buildJsonObject { put("error", "Method Not Allowed") }.toString()
+                            writeResponse(output, 405, "Method Not Allowed", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+                            return
+                        }
                         if (!isAuthorized(headers, cfg)) {
                             writeUnauthorized(output)
                             return
@@ -263,6 +328,93 @@ class LanMcpServer(
         writeResponse(output, 401, "Unauthorized", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
     }
 
+    private fun writeApiDisabled(output: java.io.OutputStream) {
+        val err = buildJsonObject {
+            put("ok", false)
+            putJsonObject("error") {
+                put("code", "API_DISABLED")
+                put("message", "REST API server is disabled on device")
+            }
+        }.toString()
+        writeResponse(output, 503, "Service Unavailable", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+    }
+
+    private suspend fun handleRestToolCall(
+        output: java.io.OutputStream,
+        toolName: String,
+        bodyStr: String
+    ) {
+        val params = if (bodyStr.isBlank()) {
+            JsonObject(emptyMap())
+        } else {
+            runCatching { json.parseToJsonElement(bodyStr).jsonObject }.getOrNull()
+        }
+        if (params == null) {
+            val err = buildJsonObject {
+                put("ok", false)
+                put("tool", toolName)
+                putJsonObject("error") {
+                    put("code", "INVALID_JSON")
+                    put("message", "Request body must be a valid JSON object.")
+                }
+            }.toString()
+            writeResponse(output, 400, "Bad Request", "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+            return
+        }
+
+        try {
+            val result = dispatcher.dispatch(toolName, params, RpcSurface.REST_API)
+            val resultObj = runCatching { result.jsonObject }.getOrNull()
+            val isLogicalError = resultObj?.get("ok")?.jsonPrimitive?.booleanOrNull == false
+            if (isLogicalError && resultObj != null) {
+                val errCode = resultObj["error"]?.jsonPrimitive?.contentOrNull ?: "TOOL_ERROR"
+                val errMsg = resultObj["message"]?.jsonPrimitive?.contentOrNull ?: errCode
+                val (statusCode, statusReason) = when (errCode) {
+                    "CAPABILITY_DISABLED", "API_DISABLED", "HUMAN_TAKEOVER_ACTIVE" -> 403 to "Forbidden"
+                    "NOT_FOUND", "UNKNOWN_TOOL" -> 404 to "Not Found"
+                    "INVALID_ACTION", "INVALID_PARAMS", "MISSING_PATH", "CONFIRMATION_REQUIRED" -> 400 to "Bad Request"
+                    else -> 500 to "Internal Server Error"
+                }
+                val resp = buildJsonObject {
+                    put("ok", false)
+                    put("tool", toolName)
+                    putJsonObject("error") {
+                        put("code", errCode)
+                        put("message", errMsg)
+                        resultObj["capability"]?.let { put("capability", it) }
+                    }
+                    put("result", result)
+                }.toString()
+                writeResponse(output, statusCode, statusReason, "application/json; charset=utf-8", resp.toByteArray(Charsets.UTF_8), cors = true)
+            } else {
+                val resp = buildJsonObject {
+                    put("ok", true)
+                    put("tool", toolName)
+                    put("result", result)
+                }.toString()
+                writeResponse(output, 200, "OK", "application/json; charset=utf-8", resp.toByteArray(Charsets.UTF_8), cors = true)
+            }
+        } catch (t: Throwable) {
+            val msg = t.message ?: t.javaClass.simpleName
+            val (statusCode, statusReason, errCode) = when {
+                t.javaClass.simpleName == "CapabilityDisabledException" -> Triple(403, "Forbidden", "CAPABILITY_DISABLED")
+                t.javaClass.simpleName == "ApiDisabledException" -> Triple(403, "Forbidden", "API_DISABLED")
+                msg.contains("Unknown RPC method", ignoreCase = true) -> Triple(404, "Not Found", "UNKNOWN_TOOL")
+                msg.contains("Missing ", ignoreCase = true) -> Triple(400, "Bad Request", "INVALID_PARAMS")
+                else -> Triple(500, "Internal Server Error", "INTERNAL_ERROR")
+            }
+            val err = buildJsonObject {
+                put("ok", false)
+                put("tool", toolName)
+                putJsonObject("error") {
+                    put("code", errCode)
+                    put("message", msg)
+                }
+            }.toString()
+            writeResponse(output, statusCode, statusReason, "application/json; charset=utf-8", err.toByteArray(Charsets.UTF_8), cors = true)
+        }
+    }
+
     private fun parseQueryParam(queryString: String, name: String): String? {
         if (queryString.isBlank()) return null
         for (pair in queryString.split("&")) {
@@ -283,7 +435,11 @@ class LanMcpServer(
         queryString: String,
         cfg: GatewayConfig?
     ) {
-        if (cfg == null || !cfg.capabilities.isEnabled(CapabilityId.FILES)) {
+        val filesAllowed = cfg != null && (
+            (cfg.lanEnabled && cfg.capabilities.isEnabled(CapabilityId.FILES)) ||
+                (cfg.apiServerEnabled && cfg.apiCapabilities.isEnabled(CapabilityId.FILES))
+            )
+        if (!filesAllowed) {
             val err = buildJsonObject {
                 put("ok", false)
                 put("error", "CAPABILITY_DISABLED")
@@ -406,7 +562,11 @@ class LanMcpServer(
         queryString: String,
         cfg: GatewayConfig?
     ) {
-        if (cfg == null || !cfg.capabilities.isEnabled(CapabilityId.FILES)) {
+        val filesAllowed = cfg != null && (
+            (cfg.lanEnabled && cfg.capabilities.isEnabled(CapabilityId.FILES)) ||
+                (cfg.apiServerEnabled && cfg.apiCapabilities.isEnabled(CapabilityId.FILES))
+            )
+        if (!filesAllowed) {
             val err = buildJsonObject {
                 put("ok", false)
                 put("error", "CAPABILITY_DISABLED")
@@ -504,7 +664,7 @@ class LanMcpServer(
                     }
                     putJsonObject("serverInfo") {
                         put("name", "ghostdroid-lan")
-                        put("version", "0.6.1")
+                        put("version", "0.7.0")
                     }
                     put("instructions", MCP_INSTRUCTIONS)
                 }
@@ -519,7 +679,7 @@ class LanMcpServer(
             }
             "tools/list" -> {
                 val result = buildJsonObject {
-                    put("tools", dispatcher.listMcpToolDefinitions())
+                    put("tools", dispatcher.listMcpToolDefinitions(RpcSurface.MCP))
                 }
                 jsonRpcResult(id, result)
             }
@@ -530,7 +690,7 @@ class LanMcpServer(
                     jsonRpcError(id, -32602, "Missing tool name")
                 } else {
                     try {
-                        val toolResult = dispatcher.dispatch(toolName, args)
+                        val toolResult = dispatcher.dispatch(toolName, args, RpcSurface.MCP)
                         val mcpResult = formatToolResultAsMcp(toolName, toolResult)
                         jsonRpcResult(id, mcpResult)
                     } catch (t: Throwable) {
@@ -659,7 +819,7 @@ class LanMcpServer(
         if (cors) {
             sb.append("Access-Control-Allow-Origin: *\r\n")
             sb.append("Access-Control-Allow-Headers: Authorization, Content-Type, Accept\r\n")
-            sb.append("Access-Control-Allow-Methods: POST, GET, PUT, OPTIONS\r\n")
+            sb.append("Access-Control-Allow-Methods: POST, GET, PUT, DELETE, OPTIONS\r\n")
         }
         sb.append("Connection: close\r\n\r\n")
         output.write(sb.toString().toByteArray(Charsets.US_ASCII))
@@ -756,6 +916,6 @@ class LanMcpServer(
         private const val FILE_STREAM_BUFFER_SIZE = 64 * 1024
         private const val FILE_STREAM_TIMEOUT_MS = 10 * 60 * 1000
         const val MCP_INSTRUCTIONS =
-            "GhostDroid controls a real Android device via Shizuku (UID 2000). Follow a 3-tier strategy: (1) On Android 16+, check app_functions_list first and prefer app_functions_call for direct semantic actions; (2) Otherwise use off-screen virtual display by default (display='virtual') with observe + act/type/key/launch so the user's main screen stays undisturbed, even while locked; (3) Switch to display='main' only when observe reports secureSurface=true or the user explicitly asks. File transfer (ZERO-BASE64): NEVER send file bytes through MCP JSON! On LAN Direct, stream binaries directly via HTTP: push with `curl -T <local> -H \"Authorization: Bearer <token>\" \"http://<ip>:<port>/files?path=/sdcard/Download/...\"` and pull with `curl -H \"Authorization: Bearer <token>\" \"http://<ip>:<port>/files?path=...\" -o <local>`. On Remote Hub, upload to Hub `/blob` first and call `file_transfer(action=\"download\", url=..., path=...)` (or `file_transfer(action=\"upload\", url=..., path=...)` to send a device file to Hub `/blob`); also supports `list`, `stat`, `delete`. Messaging: use the unified `sms(action=\"list\"|\"wait\"|\"send\")` tool. Error recovery: if a tool returns CAPABILITY_DISABLED, do not bypass via shell—tell the user which capability toggle to enable in GhostDroid Settings; if HUMAN_TAKEOVER_ACTIVE is returned, pause mutating actions until the user hands control back."
+            "GhostDroid v0.7.0 controls a real Android device via Shizuku (UID 2000). Strategy: (1) On Android 16+, prefer app_functions_list / app_functions_call for direct semantic actions; (2) Otherwise use off-screen virtual display by default (display='virtual') with observe + act/type/key/launch/display; (3) Switch to display='main' only when observe reports secureSurface=true or explicitly requested. Unified tools: shell, device_info, notifications (read/wait/reply/clear/post), clipboard (get/set), location_get, sensors (list/read), camera (photo/video), audio (record/stop/status), contacts_search, sms (list/wait/send), calls (log/dial), calendar (list/create/delete), alarm (set/timer). Zero-Base64 files: never pass file bytes through MCP JSON; on LAN use PUT/GET /files?path=... with Bearer auth; on Remote Hub use /blob with file_transfer(action='download'|'upload'|'list'|'stat'|'delete'). REST API mirrors enabled tools at /api/v1/tools and /api/v1/tools/{toolName}. Errors: on CAPABILITY_DISABLED or API_DISABLED, do not bypass via shell—ask the user to enable the corresponding toggle in GhostDroid; on HUMAN_TAKEOVER_ACTIVE, pause mutating actions until takeover ends."
     }
 }

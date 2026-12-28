@@ -6,6 +6,7 @@ import dev.adbgateway.config.GatewayConfig
 import dev.adbgateway.config.GatewayConfigStore
 import dev.adbgateway.log.AuditLogStore
 import dev.adbgateway.rpc.DeviceRpcDispatcher
+import dev.adbgateway.rpc.RpcSurface
 import dev.adbgateway.shizuku.ShizukuManager
 import dev.adbgateway.shizuku.ShizukuState
 import kotlinx.coroutines.CoroutineScope
@@ -193,28 +194,61 @@ class WssAgentClient(
                 val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return
                 val method = obj["method"]?.jsonPrimitive?.contentOrNull ?: ""
                 val params = obj["params"]?.jsonObject ?: JsonObject(emptyMap())
-                dispatchRpc(ws, id, method, params)
+                val surface = RpcSurface.fromWire(obj["surface"]?.jsonPrimitive?.contentOrNull)
+                dispatchRpc(ws, id, method, params, surface)
             }
         }
     }
 
-    private suspend fun dispatchRpc(ws: WebSocket, id: String, method: String, params: JsonObject) {
+    private suspend fun dispatchRpc(
+        ws: WebSocket,
+        id: String,
+        method: String,
+        params: JsonObject,
+        surface: RpcSurface
+    ) {
         try {
-            val result = dispatcher.dispatch(method, params)
-            val resp = buildJsonObject {
-                put("type", "rpc_res")
-                put("id", id)
-                put("ok", true)
-                put("result", result)
+            val result = dispatcher.dispatch(method, params, surface)
+            val resultObj = runCatching { result.jsonObject }.getOrNull()
+            val isLogicalError = resultObj?.get("ok")?.jsonPrimitive?.contentOrNull == "false"
+            val resp = if (isLogicalError && resultObj != null) {
+                val errCode = resultObj["error"]?.jsonPrimitive?.contentOrNull ?: "RPC_ERROR"
+                val errMsg = resultObj["message"]?.jsonPrimitive?.contentOrNull ?: errCode
+                buildJsonObject {
+                    put("type", "rpc_res")
+                    put("id", id)
+                    put("ok", false)
+                    put("error", errCode)
+                    put("message", errMsg)
+                    resultObj["capability"]?.let { put("capability", it) }
+                    put("result", result)
+                }
+            } else {
+                buildJsonObject {
+                    put("type", "rpc_res")
+                    put("id", id)
+                    put("ok", true)
+                    put("result", result)
+                }
             }
             ws.send(resp.toString())
         } catch (t: Throwable) {
-            auditLog.add("ERR", "$method: ${t.message}", isError = true)
+            auditLog.add("ERR", "$method (${surface.wireName}): ${t.message}", isError = true)
+            val errCode = when (t.javaClass.simpleName) {
+                "CapabilityDisabledException" -> "CAPABILITY_DISABLED"
+                "ApiDisabledException" -> "API_DISABLED"
+                else -> if (t.message?.contains("Unknown RPC method", ignoreCase = true) == true) {
+                    "UNKNOWN_TOOL"
+                } else {
+                    "INTERNAL_ERROR"
+                }
+            }
             val errResp = buildJsonObject {
                 put("type", "rpc_res")
                 put("id", id)
                 put("ok", false)
-                put("error", t.message ?: t.javaClass.simpleName)
+                put("error", errCode)
+                put("message", t.message ?: t.javaClass.simpleName)
             }
             ws.send(errResp.toString())
         }
