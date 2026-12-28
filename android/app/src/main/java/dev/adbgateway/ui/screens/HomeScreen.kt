@@ -44,6 +44,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +52,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -69,6 +71,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -120,6 +123,12 @@ fun HomeScreen(
     val ctx = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    fun showNotice(msg: String) {
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
     val cfg by app.configStore.config.collectAsState()
@@ -191,6 +200,7 @@ fun HomeScreen(
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = MaterialTheme.colorScheme.surface,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -252,10 +262,10 @@ fun HomeScreen(
                                         }
                                     }
                                     RuntimeBadgeState.RECONNECTING -> {
-                                        Toast.makeText(ctx, "正在重连", Toast.LENGTH_SHORT).show()
+                                        showNotice("正在重连")
                                     }
                                     RuntimeBadgeState.RUNNING -> {
-                                        Toast.makeText(ctx, "运行中", Toast.LENGTH_SHORT).show()
+                                        showNotice("运行中")
                                     }
                                     RuntimeBadgeState.HIDDEN -> Unit
                                 }
@@ -283,22 +293,16 @@ fun HomeScreen(
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
-                modifier = Modifier.animateContentSize(
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMediumLow
-                    )
-                ),
                 onClick = {
                     if (running) {
                         GatewayForegroundService.stop(ctx)
                     } else {
                         if (!shizukuReady) {
-                            Toast.makeText(ctx, "请先启动并授权 Shizuku", Toast.LENGTH_SHORT).show()
+                            showNotice("请先启动并授权 Shizuku")
                             return@ExtendedFloatingActionButton
                         }
                         if (isRemote && !cfg.isRemoteConfigured()) {
-                            Toast.makeText(ctx, "请先配置远程中继", Toast.LENGTH_SHORT).show()
+                            showNotice("请先配置远程中继")
                             return@ExtendedFloatingActionButton
                         }
                         GatewayForegroundService.start(ctx)
@@ -323,13 +327,16 @@ fun HomeScreen(
                 },
                 text = {
                     AnimatedContent(
-                        targetState = if (running) formatUptime(elapsedSec) else "启动",
-                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(100)) },
+                        targetState = running,
+                        transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(100)) },
                         label = "fabText"
-                    ) { label ->
+                    ) { isRunning ->
                         Text(
-                            text = label,
-                            fontWeight = FontWeight.SemiBold
+                            text = if (isRunning) formatUptime(elapsedSec) else "启动",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum"
+                            )
                         )
                     }
                 }
@@ -509,7 +516,7 @@ fun HomeScreen(
             }
 
             // 3. Connection Mode Section
-            SettingsSectionHeader("接入方式")
+            SettingsSectionHeader("连接方式")
 
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 SegmentedButton(
@@ -669,61 +676,59 @@ fun HomeScreen(
                 }
             }
 
-            // 4. Service Interfaces Bento Section (MCP + REST API side by side)
+            // 4. Service Interfaces Bento Section (Two full-width cards)
             SettingsSectionHeader("服务接口")
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                InterfaceBentoCard(
-                    modifier = Modifier.weight(1f),
-                    icon = GhostVectors.McpPlug,
-                    title = "MCP",
-                    enabled = cfg.mcpServerEnabled,
-                    capabilityCountText = "已开放 $mcpEnabledCaps / $totalCaps 项能力",
-                    onToggle = { enabled ->
-                        app.configStore.setMcpServerEnabled(enabled)
-                    },
-                    onOpenCapabilities = { onOpenCapabilities(0) },
-                    onOpenConnect = {
-                        if (!channelConfigured) {
-                            Toast.makeText(ctx, "请先配置远程中继", Toast.LENGTH_SHORT).show()
-                        } else {
-                            onOpenConnect(0)
-                        }
+            InterfaceBentoCard(
+                icon = GhostVectors.McpPlug,
+                title = "MCP",
+                subtitle = if (cfg.mcpServerEnabled) "已开启" else "已关闭",
+                enabled = cfg.mcpServerEnabled,
+                connectEnabled = running,
+                capabilityCountText = "已开放 $mcpEnabledCaps / $totalCaps 项能力",
+                onToggle = { enabled ->
+                    app.configStore.setMcpServerEnabled(enabled)
+                },
+                onOpenCapabilities = { onOpenCapabilities(0) },
+                onOpenConnect = {
+                    if (!channelConfigured) {
+                        showNotice("请先配置远程中继")
+                    } else {
+                        onOpenConnect(0)
                     }
-                )
+                }
+            )
 
-                InterfaceBentoCard(
-                    modifier = Modifier.weight(1f),
-                    icon = GhostVectors.Api,
-                    title = "REST API",
-                    enabled = cfg.apiServerEnabled,
-                    capabilityCountText = "已开放 $apiEnabledCaps / $totalCaps 项能力",
-                    onToggle = { enabled ->
-                        app.configStore.setApiServerEnabled(enabled)
-                    },
-                    onOpenCapabilities = { onOpenCapabilities(1) },
-                    onOpenConnect = {
-                        if (!channelConfigured) {
-                            Toast.makeText(ctx, "请先配置远程中继", Toast.LENGTH_SHORT).show()
-                        } else {
-                            onOpenConnect(1)
-                        }
+            InterfaceBentoCard(
+                icon = GhostVectors.Api,
+                title = "REST API",
+                subtitle = if (cfg.apiServerEnabled) "已开启" else "已关闭",
+                enabled = cfg.apiServerEnabled,
+                connectEnabled = running,
+                capabilityCountText = "已开放 $apiEnabledCaps / $totalCaps 项能力",
+                onToggle = { enabled ->
+                    app.configStore.setApiServerEnabled(enabled)
+                },
+                onOpenCapabilities = { onOpenCapabilities(1) },
+                onOpenConnect = {
+                    if (!channelConfigured) {
+                        showNotice("请先配置远程中继")
+                    } else {
+                        onOpenConnect(1)
                     }
-                )
-            }
+                }
+            )
         }
     }
 }
 
 @Composable
 private fun InterfaceBentoCard(
-    modifier: Modifier = Modifier,
     icon: ImageVector,
     title: String,
+    subtitle: String,
     enabled: Boolean,
+    connectEnabled: Boolean,
     capabilityCountText: String,
     onToggle: (Boolean) -> Unit,
     onOpenCapabilities: () -> Unit,
@@ -749,24 +754,24 @@ private fun InterfaceBentoCard(
     )
 
     Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainer
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Surface(
-                    modifier = Modifier.size(36.dp),
-                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.size(40.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = iconBg
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -774,9 +779,23 @@ private fun InterfaceBentoCard(
                             imageVector = icon,
                             contentDescription = null,
                             tint = iconFg,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 Switch(
                     checked = enabled,
@@ -784,58 +803,58 @@ private fun InterfaceBentoCard(
                 )
             }
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onOpenCapabilities),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+            HorizontalDivider(
+                thickness = 0.75.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
                 Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onOpenCapabilities)
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
                         text = capabilityCountText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                 }
-            }
 
-            FilledTonalButton(
-                modifier = Modifier.fillMaxWidth(),
-                onClick = onOpenConnect,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-            ) {
-                Text("接入")
-                Spacer(Modifier.width(4.dp))
-                Icon(
-                    imageVector = GhostVectors.ArrowOutward,
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp)
-                )
+                FilledTonalButton(
+                    onClick = onOpenConnect,
+                    enabled = connectEnabled,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    Text("接入")
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = GhostVectors.ArrowOutward,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
         }
     }
 }
 
-private fun formatUptime(totalSeconds: Long): String {
-    val h = totalSeconds / 3600
-    val m = (totalSeconds % 3600) / 60
-    val s = totalSeconds % 60
+private fun formatUptime(sec: Long): String {
+    val h = sec / 3600
+    val m = (sec % 3600) / 60
+    val s = sec % 60
     return "%02d:%02d:%02d".format(h, m, s)
 }

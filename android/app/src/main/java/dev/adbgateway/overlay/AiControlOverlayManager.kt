@@ -78,17 +78,34 @@ class AiControlOverlayManager(
         val cfg = configStore.config.value
         val canDraw = hasOverlayPermission()
         val wantHalo = cfg.overlayHaloEnabled && displayId == 0 && canDraw
-        if (!wantHalo) return
+        val wantFeedback = showFeedback && cfg.actionFeedbackEnabled && summary.isNotBlank() && canDraw
+        if (!wantHalo && !wantFeedback) return
 
         mainHandler.post {
             runCatching {
                 ensureAttached()
-                mainHandler.removeCallbacks(hideHaloRunnable)
-                haloView?.let { halo ->
-                    halo.visibility = View.VISIBLE
-                    halo.fadeInAndStart(HALO_FADE_IN_MS)
+                if (wantHalo) {
+                    mainHandler.removeCallbacks(hideHaloRunnable)
+                    haloView?.let { halo ->
+                        halo.visibility = View.VISIBLE
+                        halo.fadeInAndStart(HALO_FADE_IN_MS)
+                    }
+                    mainHandler.postDelayed(hideHaloRunnable, HALO_IDLE_HIDE_MS)
                 }
-                mainHandler.postDelayed(hideHaloRunnable, HALO_IDLE_HIDE_MS)
+                if (wantFeedback) {
+                    mainHandler.removeCallbacks(hideFeedbackRunnable)
+                    feedbackPill?.let { pill ->
+                        pill.text = summary
+                        pill.visibility = View.VISIBLE
+                        pill.animate().cancel()
+                        pill.animate()
+                            .alpha(1f)
+                            .setDuration(180L)
+                            .setInterpolator(AccelerateDecelerateInterpolator())
+                            .start()
+                    }
+                    mainHandler.postDelayed(hideFeedbackRunnable, FEEDBACK_HIDE_MS)
+                }
             }
         }
     }

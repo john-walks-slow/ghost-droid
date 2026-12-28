@@ -2,6 +2,9 @@ package dev.adbgateway.ui.screens
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,10 +26,13 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -41,14 +47,17 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.adbgateway.AdbGatewayApp
+import dev.adbgateway.config.ClientSnippetBuilder
 import dev.adbgateway.config.GatewayConfig
 import dev.adbgateway.service.GatewayForegroundService
+import dev.adbgateway.ui.theme.GhostVectors
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -66,6 +75,7 @@ fun LanConfigScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { Text("局域网") },
@@ -184,6 +194,7 @@ fun RemoteConfigScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { Text("远程中继") },
@@ -284,6 +295,35 @@ fun RemoteConfigScreen(
                         }
                     }
                 }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        runCatching {
+                            ctx.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(ClientSnippetBuilder.DOCS_HUB_DEPLOY_URL))
+                            )
+                        }.onFailure {
+                            scope.launch { snackbarHostState.showSnackbar("无法打开浏览器") }
+                        }
+                    },
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow
+            ) {
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("中继部署指南") },
+                    supportingContent = { Text("查看官网文档，了解如何搭建与配对远程中继") },
+                    trailingContent = {
+                        Icon(
+                            imageVector = GhostVectors.ArrowOutward,
+                            contentDescription = "打开文档",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                )
             }
 
             if (cfg.isRemoteConfigured()) {

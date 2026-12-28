@@ -11,17 +11,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -35,7 +32,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -139,100 +135,105 @@ private fun GhostDroidRoot() {
                 }
             )
         } else {
-            Scaffold(
-                containerColor = MaterialTheme.colorScheme.surface,
-                contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                snackbarHost = { SnackbarHost(snackbarHostState) },
-                bottomBar = {
-                    AnimatedVisibility(
-                        visible = activeSubPage == ActiveSubPage.NONE,
-                        enter = slideInVertically(tween(240, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(180)),
-                        exit = slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(140))
-                    ) {
-                        NavigationBar {
-                            NavigationBarItem(
-                                selected = selectedTab == 0,
-                                onClick = { selectedTab = 0 },
-                                icon = { Icon(Icons.Rounded.Home, contentDescription = "主页") },
-                                label = { Text("主页") }
-                            )
-
-                            NavigationBarItem(
-                                selected = selectedTab == 1,
-                                onClick = { selectedTab = 1 },
-                                icon = { DisplayTabIcon(color = LocalContentColor.current) },
-                                label = { Text("虚拟屏") }
-                            )
-
-                            NavigationBarItem(
-                                selected = selectedTab == 2,
-                                onClick = { selectedTab = 2 },
-                                icon = { Icon(Icons.Rounded.Settings, contentDescription = "设置") },
-                                label = { Text("设置") }
-                            )
-                        }
+            // Subpages slide full-screen over the tabbed Scaffold so NavigationBar stays intact
+            // with zero bottom-padding collapse and authentic M3 Shared-Axis X push/pop z-ordering.
+            AnimatedContent(
+                targetState = activeSubPage,
+                modifier = Modifier.fillMaxSize(),
+                transitionSpec = {
+                    val pushing = targetState != ActiveSubPage.NONE
+                    if (pushing) {
+                        ContentTransform(
+                            targetContentEnter = slideInHorizontally(
+                                animationSpec = tween(260, easing = FastOutSlowInEasing)
+                            ) { it / 4 } + fadeIn(tween(200)),
+                            initialContentExit = slideOutHorizontally(
+                                animationSpec = tween(260, easing = FastOutSlowInEasing)
+                            ) { -it / 12 } + fadeOut(tween(150)),
+                            targetContentZIndex = 1f
+                        )
+                    } else {
+                        ContentTransform(
+                            targetContentEnter = slideInHorizontally(
+                                animationSpec = tween(240, easing = FastOutSlowInEasing)
+                            ) { -it / 12 } + fadeIn(tween(180)),
+                            initialContentExit = slideOutHorizontally(
+                                animationSpec = tween(240, easing = FastOutSlowInEasing)
+                            ) { it / 4 } + fadeOut(tween(180)),
+                            targetContentZIndex = -1f
+                        )
                     }
-                }
-            ) { pad ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(pad)
-                ) {
-                    // Material 3 Shared-Axis X transition for subpage push/pop
-                    AnimatedContent(
-                        targetState = activeSubPage,
-                        transitionSpec = {
-                            val pushing = targetState != ActiveSubPage.NONE
-                            if (pushing) {
-                                (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 5 } +
-                                    fadeIn(tween(220))) togetherWith
-                                    (slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { -it / 10 } +
-                                        fadeOut(tween(160)))
-                            } else {
-                                (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 10 } +
-                                    fadeIn(tween(200))) togetherWith
-                                    (slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { it / 5 } +
-                                        fadeOut(tween(160)))
+                },
+                label = "subpageTransition"
+            ) { page ->
+                when (page) {
+                    ActiveSubPage.CONNECT -> ConnectScreen(
+                        snackbarHostState = snackbarHostState,
+                        initialTab = connectInitialTab,
+                        onBack = { activeSubPage = ActiveSubPage.NONE }
+                    )
+
+                    ActiveSubPage.LAN_CONFIG -> LanConfigScreen(
+                        snackbarHostState = snackbarHostState,
+                        onBack = { activeSubPage = ActiveSubPage.NONE }
+                    )
+
+                    ActiveSubPage.REMOTE_CONFIG -> RemoteConfigScreen(
+                        snackbarHostState = snackbarHostState,
+                        onBack = { activeSubPage = ActiveSubPage.NONE }
+                    )
+
+                    ActiveSubPage.PERMISSIONS -> PermissionsScreen(
+                        snackbarHostState = snackbarHostState,
+                        onBack = { activeSubPage = ActiveSubPage.NONE }
+                    )
+
+                    ActiveSubPage.CAPABILITIES -> CapabilitiesScreen(
+                        snackbarHostState = snackbarHostState,
+                        initialTab = capabilitiesInitialTab,
+                        onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
+                        onBack = { activeSubPage = ActiveSubPage.NONE }
+                    )
+
+                    ActiveSubPage.APP_FUNCTIONS -> AppFunctionsScreen(
+                        snackbarHostState = snackbarHostState,
+                        onBack = { activeSubPage = ActiveSubPage.NONE }
+                    )
+
+                    ActiveSubPage.NONE -> {
+                        Scaffold(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                            bottomBar = {
+                                NavigationBar {
+                                    NavigationBarItem(
+                                        selected = selectedTab == 0,
+                                        onClick = { selectedTab = 0 },
+                                        icon = { Icon(Icons.Rounded.Home, contentDescription = "主页") },
+                                        label = { Text("主页") }
+                                    )
+
+                                    NavigationBarItem(
+                                        selected = selectedTab == 1,
+                                        onClick = { selectedTab = 1 },
+                                        icon = { DisplayTabIcon(color = LocalContentColor.current) },
+                                        label = { Text("虚拟屏") }
+                                    )
+
+                                    NavigationBarItem(
+                                        selected = selectedTab == 2,
+                                        onClick = { selectedTab = 2 },
+                                        icon = { Icon(Icons.Rounded.Settings, contentDescription = "设置") },
+                                        label = { Text("设置") }
+                                    )
+                                }
                             }
-                        },
-                        label = "subpageTransition"
-                    ) { page ->
-                        when (page) {
-                            ActiveSubPage.CONNECT -> ConnectScreen(
-                                snackbarHostState = snackbarHostState,
-                                initialTab = connectInitialTab,
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
-
-                            ActiveSubPage.LAN_CONFIG -> LanConfigScreen(
-                                snackbarHostState = snackbarHostState,
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
-
-                            ActiveSubPage.REMOTE_CONFIG -> RemoteConfigScreen(
-                                snackbarHostState = snackbarHostState,
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
-
-                            ActiveSubPage.PERMISSIONS -> PermissionsScreen(
-                                snackbarHostState = snackbarHostState,
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
-
-                            ActiveSubPage.CAPABILITIES -> CapabilitiesScreen(
-                                snackbarHostState = snackbarHostState,
-                                initialTab = capabilitiesInitialTab,
-                                onOpenAppFunctions = { activeSubPage = ActiveSubPage.APP_FUNCTIONS },
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
-
-                            ActiveSubPage.APP_FUNCTIONS -> AppFunctionsScreen(
-                                snackbarHostState = snackbarHostState,
-                                onBack = { activeSubPage = ActiveSubPage.NONE }
-                            )
-
-                            ActiveSubPage.NONE -> {
+                        ) { pad ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(pad)
+                            ) {
                                 Crossfade(
                                     targetState = selectedTab,
                                     animationSpec = tween(200),

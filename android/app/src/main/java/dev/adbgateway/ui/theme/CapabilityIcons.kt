@@ -46,13 +46,18 @@ fun CapabilityIcon(
             CapabilityId.SCREEN_CONTROL -> drawScreenControl(iconColor, stroke)
             CapabilityId.SHELL -> drawShell(iconColor, stroke)
             CapabilityId.APP_FUNCTIONS -> drawAppFunctions(iconColor, stroke)
-            CapabilityId.NOTIFICATIONS_CLIPBOARD -> drawNotifications(iconColor, stroke)
+            CapabilityId.NOTIFICATIONS -> drawNotifications(iconColor, stroke)
+            CapabilityId.CLIPBOARD -> drawClipboard(iconColor, stroke)
             CapabilityId.FILES -> drawFiles(iconColor, stroke)
-            CapabilityId.LOCATION_SENSORS -> drawLocation(iconColor, stroke)
+            CapabilityId.CALENDAR -> drawCalendarAlarm(iconColor, stroke)
+            CapabilityId.ALARM -> drawAlarmClock(iconColor, stroke)
+            CapabilityId.LOCATION -> drawLocation(iconColor, stroke)
+            CapabilityId.SENSORS -> drawSensors(iconColor, stroke)
             CapabilityId.CAMERA -> drawCamera(iconColor, stroke)
-                CapabilityId.AUDIO -> drawAudioMic(iconColor, stroke)
-            CapabilityId.CONTACTS_SMS -> drawContactsSms(iconColor, stroke)
-                CapabilityId.CALENDAR_ALARM -> drawCalendarAlarm(iconColor, stroke)
+            CapabilityId.AUDIO -> drawAudioMic(iconColor, stroke)
+            CapabilityId.CONTACTS -> drawContacts(iconColor, stroke)
+            CapabilityId.SMS -> drawContactsSms(iconColor, stroke)
+            CapabilityId.CALLS -> drawPhoneCall(iconColor, stroke)
         }
     }
 }
@@ -577,4 +582,81 @@ object GhostVectors {
             }
         }.build()
     }
+}
+
+private fun DrawScope.drawClipboard(color: Color, stroke: Stroke) {
+    val w = size.width
+    val h = size.height
+    drawRoundRect(
+        color = color,
+        topLeft = Offset(w * 0.2f, h * 0.18f),
+        size = Size(w * 0.6f, h * 0.7f),
+        cornerRadius = CornerRadius(w * 0.1f, w * 0.1f),
+        style = stroke
+    )
+    drawRoundRect(
+        color = color,
+        topLeft = Offset(w * 0.35f, h * 0.1f),
+        size = Size(w * 0.3f, h * 0.14f),
+        cornerRadius = CornerRadius(w * 0.05f, w * 0.05f),
+        style = stroke
+    )
+    drawLine(color, Offset(w * 0.33f, h * 0.48f), Offset(w * 0.67f, h * 0.48f), stroke.width, StrokeCap.Round)
+    drawLine(color, Offset(w * 0.33f, h * 0.64f), Offset(w * 0.56f, h * 0.64f), stroke.width, StrokeCap.Round)
+}
+
+private fun DrawScope.drawAlarmClock(color: Color, stroke: Stroke) {
+    val w = size.width
+    val h = size.height
+    drawCircle(color = color, radius = w * 0.33f, center = Offset(w * 0.5f, h * 0.54f), style = stroke)
+    drawLine(color, Offset(w * 0.5f, h * 0.54f), Offset(w * 0.5f, h * 0.37f), stroke.width, StrokeCap.Round)
+    drawLine(color, Offset(w * 0.5f, h * 0.54f), Offset(w * 0.63f, h * 0.6f), stroke.width, StrokeCap.Round)
+    drawLine(color, Offset(w * 0.2f, h * 0.22f), Offset(w * 0.32f, h * 0.14f), stroke.width, StrokeCap.Round)
+    drawLine(color, Offset(w * 0.8f, h * 0.22f), Offset(w * 0.68f, h * 0.14f), stroke.width, StrokeCap.Round)
+}
+
+private fun DrawScope.drawSensors(color: Color, stroke: Stroke) {
+    val w = size.width
+    val h = size.height
+    val path = Path().apply {
+        moveTo(w * 0.12f, h * 0.54f)
+        lineTo(w * 0.28f, h * 0.54f)
+        lineTo(w * 0.38f, h * 0.24f)
+        lineTo(w * 0.54f, h * 0.76f)
+        lineTo(w * 0.66f, h * 0.42f)
+        lineTo(w * 0.74f, h * 0.54f)
+        lineTo(w * 0.88f, h * 0.54f)
+    }
+    drawPath(path = path, color = color, style = stroke)
+}
+
+private fun DrawScope.drawContacts(color: Color, stroke: Stroke) {
+    val w = size.width
+    val h = size.height
+    drawCircle(color = color, radius = w * 0.16f, center = Offset(w * 0.5f, h * 0.33f), style = stroke)
+    val arcPath = Path().apply {
+        moveTo(w * 0.2f, h * 0.82f)
+        cubicTo(w * 0.2f, h * 0.58f, w * 0.8f, h * 0.58f, w * 0.8f, h * 0.82f)
+    }
+    drawPath(path = arcPath, color = color, style = stroke)
+}
+
+private fun DrawScope.drawPhoneCall(color: Color, stroke: Stroke) {
+    val w = size.width
+    val h = size.height
+    val path = Path().apply {
+        moveTo(w * 0.24f, h * 0.2f)
+        lineTo(w * 0.37f, h * 0.2f)
+        lineTo(w * 0.42f, h * 0.36f)
+        lineTo(w * 0.34f, h * 0.44f)
+        cubicTo(w * 0.4f, h * 0.56f, w * 0.44f, h * 0.6f, w * 0.56f, h * 0.66f)
+        lineTo(w * 0.64f, h * 0.58f)
+        lineTo(w * 0.8f, h * 0.63f)
+        lineTo(w * 0.8f, h * 0.76f)
+        cubicTo(w * 0.8f, h * 0.82f, w * 0.72f, h * 0.84f, w * 0.66f, h * 0.82f)
+        cubicTo(w * 0.38f, h * 0.74f, w * 0.26f, h * 0.62f, w * 0.18f, h * 0.34f)
+        cubicTo(w * 0.16f, h * 0.28f, w * 0.18f, h * 0.2f, w * 0.24f, h * 0.2f)
+        close()
+    }
+    drawPath(path = path, color = color, style = stroke)
 }

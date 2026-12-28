@@ -27,6 +27,7 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -137,6 +138,7 @@ fun SettingsScreen(
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = MaterialTheme.colorScheme.surface,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -175,7 +177,7 @@ fun SettingsScreen(
                 ListItem(
                     modifier = Modifier.clickable(onClick = onOpenCapabilities),
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    headlineContent = { Text("能力权限") },
+                    headlineContent = { Text("能力") },
                     supportingContent = { Text("已开放 $enabledCaps / $totalCaps 项") },
                     trailingContent = {
                         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null)
@@ -217,12 +219,37 @@ fun SettingsScreen(
                 GhostGroupDivider()
                 ListItem(
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    headlineContent = { Text("主屏光环") },
+                    headlineContent = { Text("操控屏幕时显示光环") },
+                    supportingContent = { Text("在主屏执行操作时显示边缘提示光环") },
                     trailingContent = {
                         Switch(
                             checked = cfg.overlayHaloEnabled,
                             onCheckedChange = { want ->
                                 app.configStore.save(cfg.copy(overlayHaloEnabled = want))
+                                if (want && !app.overlayManager.hasOverlayPermission()) {
+                                    runCatching {
+                                        ctx.startActivity(
+                                            Intent(
+                                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                Uri.parse("package:${ctx.packageName}")
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        )
+                    }
+                )
+                GhostGroupDivider()
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("操作时显示 Toast") },
+                    supportingContent = { Text("执行点击、输入等操作时在顶部弹出简短提示") },
+                    trailingContent = {
+                        Switch(
+                            checked = cfg.actionFeedbackEnabled,
+                            onCheckedChange = { want ->
+                                app.configStore.save(cfg.copy(actionFeedbackEnabled = want))
                                 if (want && !app.overlayManager.hasOverlayPermission()) {
                                     runCatching {
                                         ctx.startActivity(

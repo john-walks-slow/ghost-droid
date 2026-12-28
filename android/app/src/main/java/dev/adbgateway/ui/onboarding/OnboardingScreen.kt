@@ -1,8 +1,11 @@
 package dev.adbgateway.ui.onboarding
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -18,10 +21,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -49,7 +50,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -57,12 +57,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.shizuku.ShizukuState
+import dev.adbgateway.ui.screens.PermissionChecker
 import dev.adbgateway.ui.theme.GhostGroupDivider
 import dev.adbgateway.ui.theme.GhostMark
 import dev.adbgateway.ui.theme.GhostShapes
@@ -81,17 +81,32 @@ fun OnboardingScreen(
     val cfg by app.configStore.config.collectAsState()
     val shizukuState by app.shizukuManager.state.collectAsState()
 
-    var hasOverlayPermission by remember { mutableStateOf(app.overlayManager.hasOverlayPermission()) }
+    var refreshTick by remember { mutableIntStateOf(0) }
+
+    val calendarPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        refreshTick++
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                hasOverlayPermission = app.overlayManager.hasOverlayPermission()
                 app.shizukuManager.refreshState()
+                refreshTick++
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+
+    val hasOverlayPermission = remember(refreshTick) { app.overlayManager.hasOverlayPermission() }
+    val hasNotifAccess = remember(refreshTick) { PermissionChecker.isNotificationAccessGranted(ctx) }
+    val hasCalendarPerm = remember(refreshTick) {
+        PermissionChecker.isRuntimeGranted(ctx, Manifest.permission.READ_CALENDAR) &&
+            PermissionChecker.isRuntimeGranted(ctx, Manifest.permission.WRITE_CALENDAR)
+    }
+    val hasBatteryIgnored = remember(refreshTick) { PermissionChecker.isBatteryOptimizationIgnored(ctx) }
 
     var step by remember { mutableIntStateOf(0) }
 
@@ -215,15 +230,48 @@ fun OnboardingScreen(
                         StepPermissions(
                             shizukuState = shizukuState,
                             hasOverlayPermission = hasOverlayPermission,
-                            onRequestShizuku = { app.shizukuManager.requestPermission() },
-                            onRefreshShizuku = { app.shizukuManager.refreshState() },
+                            hasNotifAccess = hasNotifAccess,
+                            hasCalendarPerm = hasCalendarPerm,
+                            hasBatteryIgnored = hasBatteryIgnored,
+                            onActionShizuku = {
+                                when (shizukuState) {
+                                    ShizukuState.NOT_RUNNING -> PermissionChecker.openShizukuApp(ctx)
+                                    ShizukuState.PERMISSION_REQUIRED -> app.shizukuManager.requestPermission()
+                                    else -> app.shizukuManager.refreshState()
+                                }
+                            },
                             onOpenOverlaySettings = {
-                                ctx.startActivity(
-                                    Intent(
-                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:${ctx.packageName}")
+                                runCatching {
+                                    ctx.startActivity(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            Uri.parse("package:${ctx.packageName}")
+                                        )
+                                    )
+                                }
+                            },
+                            onOpenNotifSettings = {
+                                runCatching {
+                                    ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                                }
+                            },
+                            onRequestCalendar = {
+                                calendarPermLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.READ_CALENDAR,
+                                        Manifest.permission.WRITE_CALENDAR
                                     )
                                 )
+                            },
+                            onRequestBattery = {
+                                runCatching {
+                                    ctx.startActivity(
+                                        Intent(
+                                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                            Uri.parse("package:${ctx.packageName}")
+                                        )
+                                    )
+                                }
                             }
                         )
                     }
@@ -251,163 +299,147 @@ private fun StepWelcome() {
                 style = MaterialTheme.typography.headlineSmall
             )
             Text(
-                text = "GhostDroid 可将本机变成 AI 助手（MCP 客户端）可以连接和操控的 Android 设备。本应用不内置任何 AI — 你需要用自己的 AI 客户端（如 Cursor、Claude Code、Cherry Studio）来连接它。",
+                text = "GhostDroid 让你的 AI 客户端通过 MCP 或 REST API 安全地连接并操控这台 Android 设备。本应用不内置 AI 模型，需搭配 Cursor、Claude Code 等客户端使用。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
-
-
-}
-
-@Composable
-private fun NumberedStepRow(number: String, text: String) {
-    ListItem(
-        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        leadingContent = {
-            Surface(
-                modifier = Modifier.size(28.dp),
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primaryContainer
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    Text(
-                        text = number,
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                }
-            }
-        },
-        headlineContent = {
-            Text(
-                text = text,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-        }
-    )
 }
 
 @Composable
 private fun StepPermissions(
     shizukuState: ShizukuState,
     hasOverlayPermission: Boolean,
-    onRequestShizuku: () -> Unit,
-    onRefreshShizuku: () -> Unit,
-    onOpenOverlaySettings: () -> Unit
+    hasNotifAccess: Boolean,
+    hasCalendarPerm: Boolean,
+    hasBatteryIgnored: Boolean,
+    onActionShizuku: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
+    onOpenNotifSettings: () -> Unit,
+    onRequestCalendar: () -> Unit,
+    onRequestBattery: () -> Unit
 ) {
     val shizukuGranted = shizukuState == ShizukuState.CONNECTED
     val shizukuStatusText = when (shizukuState) {
         ShizukuState.CONNECTED -> "已授权"
         ShizukuState.BINDING -> "连接中"
-        ShizukuState.PERMISSION_REQUIRED -> "未连接"
-        ShizukuState.NOT_RUNNING -> "未安装"
+        ShizukuState.PERMISSION_REQUIRED -> "未授权"
+        ShizukuState.NOT_RUNNING -> "未运行"
     }
 
     Text(
-        text = "准备权限",
+        text = "准备默认权限",
         style = MaterialTheme.typography.headlineSmall,
         modifier = Modifier.padding(horizontal = 4.dp)
     )
     Text(
-        text = "你可以现在授权，也可以先进入主页稍后再设置。",
+        text = "默认开启屏幕操控、Shell、AppFunctions、通知、剪贴板、文件传输、日历与闹钟能力，建议先完成以下授权。",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(horizontal = 4.dp)
     )
 
     SettingsGroupCard {
-        // Row 1: Shizuku (Core required)
-        ListItem(
-            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-            leadingContent = {
-                Icon(
-                    imageVector = if (shizukuGranted) Icons.Rounded.Check else Icons.Rounded.Build,
-                    contentDescription = null,
-                    tint = if (shizukuGranted) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
-            },
-            headlineContent = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("Shizuku（核心必需）")
-                    Text(
-                        text = shizukuStatusText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (shizukuGranted) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                    )
-                }
-            },
-            supportingContent = {
-                Text("免 Root 操控离屏虚拟屏与系统能力")
-            },
-            trailingContent = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    if (!shizukuGranted) {
-                        FilledTonalButton(onClick = onRequestShizuku) {
-                            Text("授权")
-                        }
-                    }
-                    TextButton(onClick = onRefreshShizuku) {
-                        Text("刷新")
-                    }
-                }
-            }
+        OnboardingPermRow(
+            title = "Shizuku",
+            status = shizukuStatusText,
+            description = "屏幕操控、Shell、剪贴板与文件传输必需",
+            granted = shizukuGranted,
+            actionLabel = if (shizukuState == ShizukuState.NOT_RUNNING) "打开" else "授权",
+            isCore = true,
+            onAction = onActionShizuku
         )
-
         GhostGroupDivider()
-
-        // Row 2: Overlay permission (Optional)
-        ListItem(
-            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-            leadingContent = {
-                Icon(
-                    imageVector = if (hasOverlayPermission) Icons.Rounded.Check else Icons.Rounded.Info,
-                    contentDescription = null,
-                    tint = if (hasOverlayPermission) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
-            },
-            headlineContent = { Text("悬浮窗权限（可选）") },
-            supportingContent = {
-                Text("AI 操控主屏时在四周显示彩条光环与顶部提示，不开启也可正常使用")
-            },
-            trailingContent = {
-                if (hasOverlayPermission) {
-                    Text(
-                        text = "已开启",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 8.dp)
-                    )
-                } else {
-                    FilledTonalButton(onClick = onOpenOverlaySettings) {
-                        Text("去开启")
-                    }
-                }
-            }
+        OnboardingPermRow(
+            title = "悬浮窗",
+            status = if (hasOverlayPermission) "已授权" else "未授权",
+            description = "操控屏幕时显示边缘光环与操作提示",
+            granted = hasOverlayPermission,
+            actionLabel = "前往",
+            onAction = onOpenOverlaySettings
+        )
+        GhostGroupDivider()
+        OnboardingPermRow(
+            title = "通知使用权",
+            status = if (hasNotifAccess) "已授权" else "未授权",
+            description = "用于读取、回复与清除系统通知",
+            granted = hasNotifAccess,
+            actionLabel = "前往",
+            onAction = onOpenNotifSettings
+        )
+        GhostGroupDivider()
+        OnboardingPermRow(
+            title = "日历",
+            status = if (hasCalendarPerm) "已授权" else "未授权",
+            description = "用于读取与创建本地日程",
+            granted = hasCalendarPerm,
+            actionLabel = "授权",
+            onAction = onRequestCalendar
+        )
+        GhostGroupDivider()
+        OnboardingPermRow(
+            title = "忽略电池优化",
+            status = if (hasBatteryIgnored) "已允许" else "未设置",
+            description = "避免系统在后台中断连接服务",
+            granted = hasBatteryIgnored,
+            actionLabel = "设置",
+            onAction = onRequestBattery
         )
     }
+}
+
+@Composable
+private fun OnboardingPermRow(
+    title: String,
+    status: String,
+    description: String,
+    granted: Boolean,
+    actionLabel: String,
+    isCore: Boolean = false,
+    onAction: () -> Unit
+) {
+    ListItem(
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        leadingContent = {
+            Icon(
+                imageVector = when {
+                    granted -> Icons.Rounded.Check
+                    isCore -> Icons.Rounded.Build
+                    else -> Icons.Rounded.Info
+                },
+                contentDescription = null,
+                tint = if (granted) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+        },
+        headlineContent = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(title)
+                Text(
+                    text = status,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (granted) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+        },
+        supportingContent = { Text(description) },
+        trailingContent = {
+            if (!granted) {
+                FilledTonalButton(onClick = onAction) {
+                    Text(actionLabel)
+                }
+            }
+        }
+    )
 }
