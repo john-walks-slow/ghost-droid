@@ -10,11 +10,13 @@ import dev.adbgateway.adb.DeviceRegistry
 import dev.adbgateway.capabilities.CapabilitiesProvider
 import dev.adbgateway.capabilities.FileTransferHelper
 import dev.adbgateway.config.GatewayConfigStore
+import dev.adbgateway.config.PermissionId
 import dev.adbgateway.device.NotificationsHelper
 import dev.adbgateway.log.AuditLogStore
 import dev.adbgateway.overlay.AiControlOverlayManager
 import dev.adbgateway.shizuku.ShizukuManager
 import dev.adbgateway.shizuku.ShizukuState
+import dev.adbgateway.ui.screens.PermissionChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -103,6 +105,28 @@ class DeviceRpcDispatcher(
                 put("surface", surface.wireName)
                 put("capability", requiredCap.name)
                 put("message", "Capability '${requiredCap.displayName}' is disabled for $surfaceName in GhostDroid settings.")
+            }
+        }
+
+        if (requiredCap != null && requiredCap.requiredPermissions.isNotEmpty()) {
+            val missingPerm = requiredCap.requiredPermissions.firstOrNull { perm ->
+                !PermissionChecker.isGranted(context, perm, shizuku.state.value)
+            }
+            if (missingPerm != null) {
+                val tag = if (surface == RpcSurface.REST_API) "API" else "PERM"
+                val detail = when (missingPerm) {
+                    PermissionId.SHIZUKU -> "Shizuku is not connected on device. Please start and authorize Shizuku in GhostDroid."
+                    PermissionId.NOTIFICATION_ACCESS -> "Notification access is not granted for GhostDroid."
+                    else -> "Android permission '${missingPerm.label}' is not granted for GhostDroid."
+                }
+                auditLog.add(tag, "Blocked '$method': missing ${missingPerm.name}", isError = true)
+                return buildJsonObject {
+                    put("ok", false)
+                    put("error", "PERMISSION_MISSING")
+                    put("permission", missingPerm.name)
+                    put("capability", requiredCap.name)
+                    put("message", detail)
+                }
             }
         }
 

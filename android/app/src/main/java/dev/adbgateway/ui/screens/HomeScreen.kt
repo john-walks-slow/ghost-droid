@@ -158,11 +158,13 @@ fun HomeScreen(
         }
     }
 
-    val shizukuReady = shizukuState == ShizukuState.CONNECTED
-    val missingOptionalPerms = remember(permRefreshTick) {
-        PermissionChecker.missingOptionalPermissions(ctx)
+    val shizukuChecking = shizukuState == ShizukuState.BINDING
+    val shizukuNeedsAction = remember(cfg, shizukuState) {
+        PermissionChecker.needsShizukuWarning(cfg, shizukuState)
     }
-    val allPermsReady = shizukuReady && missingOptionalPerms.isEmpty()
+    val missingOptionalPerms = remember(permRefreshTick, cfg, shizukuState) {
+        PermissionChecker.missingActiveOtherPermissions(ctx, cfg, shizukuState)
+    }
 
     val isRemote = cfg.isRemoteMode()
     val channelConfigured = !isRemote || cfg.isRemoteConfigured()
@@ -170,15 +172,12 @@ fun HomeScreen(
     val transportReconnecting = running && if (isRemote) wssState == WssState.CONNECTING else lanStatus.state == LanState.STARTING
     val transportError = running && if (isRemote) wssState == WssState.ERROR else lanStatus.state == LanState.ERROR
 
-    val shizukuChecking = shizukuState == ShizukuState.BINDING
-    val shizukuNeedsAction = shizukuState == ShizukuState.NOT_RUNNING || shizukuState == ShizukuState.PERMISSION_REQUIRED
-
+    // Top-right badge represents PURE runtime/connection state (no overlap with permission cards)
     val badgeState = when {
         shizukuChecking -> RuntimeBadgeState.CHECKING
-        shizukuNeedsAction || transportError -> RuntimeBadgeState.WARNING
+        transportError -> RuntimeBadgeState.WARNING
         transportReconnecting -> RuntimeBadgeState.RECONNECTING
         transportHealthy || running -> RuntimeBadgeState.RUNNING
-        !allPermsReady -> RuntimeBadgeState.WARNING
         else -> RuntimeBadgeState.HIDDEN
     }
 
@@ -305,14 +304,7 @@ fun HomeScreen(
                     if (running) {
                         GatewayForegroundService.stop(ctx)
                     } else {
-                        if (shizukuChecking) {
-                            showNotice("正在检测 Shizuku，请稍候")
-                            return@ExtendedFloatingActionButton
-                        }
-                        if (!shizukuReady) {
-                            showNotice("请先启动并授权 Shizuku")
-                            return@ExtendedFloatingActionButton
-                        }
+
                         if (isRemote && !cfg.isRemoteConfigured()) {
                             showNotice("请先配置远程中继")
                             return@ExtendedFloatingActionButton

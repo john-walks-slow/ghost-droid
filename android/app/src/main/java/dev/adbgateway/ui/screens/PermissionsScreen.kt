@@ -1,6 +1,5 @@
 package dev.adbgateway.ui.screens
 
-import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -50,9 +49,13 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import dev.adbgateway.AdbGatewayApp
+import dev.adbgateway.config.CapabilityId
+import dev.adbgateway.config.GatewayConfig
+import dev.adbgateway.config.PermissionId
 import dev.adbgateway.shizuku.ShizukuState
 import dev.adbgateway.ui.theme.GhostGroupDivider
 import dev.adbgateway.ui.theme.SettingsGroupCard
+import dev.adbgateway.ui.theme.SettingsSectionHeader
 import dev.adbgateway.ui.theme.ghostRunningGreen
 import dev.adbgateway.ui.theme.ghostWarningColor
 import kotlinx.coroutines.launch
@@ -70,6 +73,8 @@ object PermissionChecker {
         return flat.contains(context.packageName)
     }
 
+    fun isOverlayGranted(context: Context): Boolean = Settings.canDrawOverlays(context)
+
     fun isBatteryOptimizationIgnored(context: Context): Boolean {
         val pm = context.getSystemService(PowerManager::class.java) ?: return true
         return pm.isIgnoringBatteryOptimizations(context.packageName)
@@ -78,17 +83,109 @@ object PermissionChecker {
     fun isRuntimeGranted(context: Context, permission: String): Boolean =
         context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
-    fun optionalPermissionSummary(context: Context): List<PermItem> = listOf(
-        PermItem("notif", "通知使用权", isNotificationAccessGranted(context)),
-        PermItem("sms", "短信", isRuntimeGranted(context, Manifest.permission.READ_SMS)),
-        PermItem("camera", "相机", isRuntimeGranted(context, Manifest.permission.CAMERA)),
-        PermItem("audio", "麦克风", isRuntimeGranted(context, Manifest.permission.RECORD_AUDIO)),
-        PermItem("calendar", "日历", isRuntimeGranted(context, Manifest.permission.READ_CALENDAR)),
-        PermItem("battery", "忽略电池优化", isBatteryOptimizationIgnored(context))
-    )
+    fun isGranted(context: Context, id: PermissionId, shizukuState: ShizukuState): Boolean = when (id) {
+        PermissionId.SHIZUKU -> shizukuState == ShizukuState.CONNECTED
+        PermissionId.OVERLAY -> isOverlayGranted(context)
+        PermissionId.BATTERY_OPTIMIZATION -> isBatteryOptimizationIgnored(context)
+        PermissionId.NOTIFICATION_ACCESS -> isNotificationAccessGranted(context)
+        else -> id.androidPermissions.all { isRuntimeGranted(context, it) }
+    }
 
-    fun missingOptionalPermissions(context: Context): List<PermItem> =
-        optionalPermissionSummary(context).filter { !it.granted }
+    fun activeRequiredPermissions(cfg: GatewayConfig): Set<PermissionId> {
+        val required = linkedSetOf<PermissionId>()
+        // Base permissions always participate in readiness guidance
+        PermissionId.entries.filter { it.isBase }.forEach { required.add(it) }
+
+        val checkMcp = cfg.mcpServerEnabled || !cfg.apiServerEnabled
+        val checkApi = cfg.apiServerEnabled
+        CapabilityId.entries.forEach { cap ->
+            if (!cap.isAvailableOnDevice()) return@forEach
+            val enabled = (checkMcp && cfg.capabilities.isEnabled(cap)) ||
+                (checkApi && cfg.apiCapabilities.isEnabled(cap))
+            if (enabled) {
+                required.addAll(cap.requiredPermissions)
+            }
+        }
+        return required
+    }
+
+    fun missingForCapability(
+        context: Context,
+        cap: CapabilityId,
+        shizukuState: ShizukuState
+    ): List<PermissionId> = cap.requiredPermissions.filter { !isGranted(context, it, shizukuState) }
+
+    fun needsShizukuWarning(cfg: GatewayConfig, shizukuState: ShizukuState): Boolean =
+        PermissionId.SHIZUKU in activeRequiredPermissions(cfg) &&
+            (shizukuState == ShizukuState.NOT_RUNNING || shizukuState == ShizukuState.PERMISSION_REQUIRED)
+
+    fun missingActiveOtherPermissions(
+        context: Context,
+        cfg: GatewayConfig,
+        shizukuState: ShizukuState
+    ): List<PermissionId> = activeRequiredPermissions(cfg)
+        .filter { it != PermissionId.SHIZUKU && !isGranted(context, it, shizukuState) }
+
+    fun missingActivePermissions(
+        context: Context,
+        cfg: GatewayConfig,
+        shizukuState: ShizukuState
+    ): List<PermissionId> = activeRequiredPermissions(cfg)
+        .filter { perm ->
+            if (perm == PermissionId.SHIZUKU) {
+                shizukuState == ShizukuState.NOT_RUNNING || shizukuState == ShizukuState.PERMISSION_REQUIRED
+            } else {
+                !isGranted(context, perm, shizukuState)
+            }
+        }
+
+    fun openPermissionGrant(
+        context: Context,
+        permission: PermissionId,
+        shizukuState: ShizukuState,
+        onRequestShizuku: () -> Unit,
+        onRequestRuntime: (Array<String>) -> Unit
+    ) {
+        when (permission) {
+            PermissionId.SHIZUKU -> {
+                if (shizukuState == ShizukuState.NOT_RUNNING) {
+                    openShizukuApp(context)
+                } else {
+                    onRequestShizuku()
+                }
+            }
+            PermissionId.OVERLAY -> {
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                    )
+                }
+            }
+            PermissionId.BATTERY_OPTIMIZATION -> {
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                    )
+                }
+            }
+            PermissionId.NOTIFICATION_ACCESS -> {
+                runCatching {
+                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                }
+            }
+            else -> {
+                if (permission.androidPermissions.isNotEmpty()) {
+                    onRequestRuntime(permission.androidPermissions.toTypedArray())
+                }
+            }
+        }
+    }
 
     fun openShizukuApp(context: Context): Boolean {
         val pm = context.packageManager
@@ -140,12 +237,12 @@ fun PermissionsScreen(
         refreshTick++
     }
 
-    val notifGranted = remember(refreshTick) { PermissionChecker.isNotificationAccessGranted(ctx) }
-    val smsGranted = remember(refreshTick) { PermissionChecker.isRuntimeGranted(ctx, Manifest.permission.READ_SMS) }
-    val cameraGranted = remember(refreshTick) { PermissionChecker.isRuntimeGranted(ctx, Manifest.permission.CAMERA) }
-    val audioGranted = remember(refreshTick) { PermissionChecker.isRuntimeGranted(ctx, Manifest.permission.RECORD_AUDIO) }
-    val calendarGranted = remember(refreshTick) { PermissionChecker.isRuntimeGranted(ctx, Manifest.permission.READ_CALENDAR) }
-    val batteryIgnored = remember(refreshTick) { PermissionChecker.isBatteryOptimizationIgnored(ctx) }
+    val basePerms = remember {
+        listOf(PermissionId.SHIZUKU, PermissionId.OVERLAY, PermissionId.BATTERY_OPTIMIZATION)
+    }
+    val capabilityPerms = remember {
+        PermissionId.entries.filter { it !in basePerms }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
@@ -166,104 +263,75 @@ fun PermissionsScreen(
                 .fillMaxSize()
                 .padding(pad)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            SettingsSectionHeader("基础权限")
             SettingsGroupCard {
-                PermissionRow(
-                    title = "Shizuku",
-                    status = when (shizukuState) {
-                        ShizukuState.CONNECTED -> "已授权"
-                        ShizukuState.PERMISSION_REQUIRED -> "未授权"
-                        ShizukuState.NOT_RUNNING -> "未运行"
-                        ShizukuState.BINDING -> "连接中"
-                    },
-                    granted = shizukuState == ShizukuState.CONNECTED,
-                    warning = shizukuState != ShizukuState.CONNECTED,
-                    onClick = {
-                        when (shizukuState) {
-                            ShizukuState.NOT_RUNNING -> {
-                                PermissionChecker.openShizukuApp(ctx)
-                            }
-                            ShizukuState.PERMISSION_REQUIRED -> {
-                                app.shizukuManager.requestPermission()
-                            }
-                            else -> {
-                                app.shizukuManager.refreshState()
-                                scope.launch { snackbarHostState.showSnackbar("Shizuku 已就绪") }
-                            }
+                basePerms.forEachIndexed { idx, perm ->
+                    val granted = remember(refreshTick, shizukuState) {
+                        PermissionChecker.isGranted(ctx, perm, shizukuState)
+                    }
+                    val statusText = when (perm) {
+                        PermissionId.SHIZUKU -> when (shizukuState) {
+                            ShizukuState.CONNECTED -> "已授权"
+                            ShizukuState.PERMISSION_REQUIRED -> "未授权"
+                            ShizukuState.NOT_RUNNING -> "未运行"
+                            ShizukuState.BINDING -> "检测中"
                         }
+                        PermissionId.BATTERY_OPTIMIZATION -> if (granted) "已允许" else "未设置"
+                        else -> if (granted) "已授权" else "未授权"
                     }
-                )
-                GhostGroupDivider()
-                PermissionRow(
-                    title = "通知使用权",
-                    status = if (notifGranted) "已授权" else "未授权",
-                    granted = notifGranted,
-                    onClick = {
-                        runCatching {
-                            ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                        }.onFailure {
-                            scope.launch { snackbarHostState.showSnackbar("无法打开系统设置") }
-                        }
-                    }
-                )
-                GhostGroupDivider()
-                PermissionRow(
-                    title = "短信",
-                    status = if (smsGranted) "已授权" else "未授权",
-                    granted = smsGranted,
-                    onClick = {
-                        runtimePermLauncher.launch(
-                            arrayOf(Manifest.permission.READ_SMS, Manifest.permission.READ_CONTACTS)
-                        )
-                    }
-                )
-                GhostGroupDivider()
-                PermissionRow(
-                    title = "相机",
-                    status = if (cameraGranted) "已授权" else "未授权",
-                    granted = cameraGranted,
-                    onClick = { runtimePermLauncher.launch(arrayOf(Manifest.permission.CAMERA)) }
-                )
-                GhostGroupDivider()
-                PermissionRow(
-                    title = "麦克风",
-                    status = if (audioGranted) "已授权" else "未授权",
-                    granted = audioGranted,
-                    onClick = { runtimePermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO)) }
-                )
-                GhostGroupDivider()
-                PermissionRow(
-                    title = "日历",
-                    status = if (calendarGranted) "已授权" else "未授权",
-                    granted = calendarGranted,
-                    onClick = {
-                        runtimePermLauncher.launch(
-                            arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)
-                        )
-                    }
-                )
-                GhostGroupDivider()
-                PermissionRow(
-                    title = "忽略电池优化",
-                    status = if (batteryIgnored) "已允许" else "未设置",
-                    granted = batteryIgnored,
-                    onClick = {
-                        if (!batteryIgnored) {
-                            runCatching {
-                                ctx.startActivity(
-                                    Intent(
-                                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                        Uri.parse("package:${ctx.packageName}")
-                                    )
+                    PermissionRow(
+                        title = perm.label,
+                        status = statusText,
+                        granted = granted,
+                        warning = perm == PermissionId.SHIZUKU &&
+                            (shizukuState == ShizukuState.NOT_RUNNING || shizukuState == ShizukuState.PERMISSION_REQUIRED),
+                        onClick = {
+                            if (granted) {
+                                scope.launch { snackbarHostState.showSnackbar("${perm.label}已就绪") }
+                            } else {
+                                PermissionChecker.openPermissionGrant(
+                                    context = ctx,
+                                    permission = perm,
+                                    shizukuState = shizukuState,
+                                    onRequestShizuku = { app.shizukuManager.requestPermission() },
+                                    onRequestRuntime = { runtimePermLauncher.launch(it) }
                                 )
                             }
-                        } else {
-                            scope.launch { snackbarHostState.showSnackbar("已允许后台运行") }
                         }
+                    )
+                    if (idx < basePerms.lastIndex) GhostGroupDivider()
+                }
+            }
+
+            SettingsSectionHeader("能力权限")
+            SettingsGroupCard {
+                capabilityPerms.forEachIndexed { idx, perm ->
+                    val granted = remember(refreshTick, shizukuState) {
+                        PermissionChecker.isGranted(ctx, perm, shizukuState)
                     }
-                )
+                    PermissionRow(
+                        title = perm.label,
+                        status = if (granted) "已授权" else "未授权",
+                        granted = granted,
+                        onClick = {
+                            if (granted) {
+                                scope.launch { snackbarHostState.showSnackbar("${perm.label}已授权") }
+                            } else {
+                                PermissionChecker.openPermissionGrant(
+                                    context = ctx,
+                                    permission = perm,
+                                    shizukuState = shizukuState,
+                                    onRequestShizuku = { app.shizukuManager.requestPermission() },
+                                    onRequestRuntime = { runtimePermLauncher.launch(it) }
+                                )
+                            }
+                        }
+                    )
+                    if (idx < capabilityPerms.lastIndex) GhostGroupDivider()
+                }
             }
 
             Spacer(Modifier.height(16.dp))

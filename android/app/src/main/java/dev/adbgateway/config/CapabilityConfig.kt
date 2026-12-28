@@ -4,28 +4,77 @@ import android.Manifest
 import android.os.Build
 import kotlinx.serialization.Serializable
 
+enum class PermissionId(
+    val label: String,
+    val androidPermissions: List<String> = emptyList(),
+    val isBase: Boolean = false
+) {
+    SHIZUKU(label = "Shizuku"),
+    OVERLAY(label = "悬浮窗", isBase = true),
+    BATTERY_OPTIMIZATION(label = "忽略电池优化", isBase = true),
+    NOTIFICATION_ACCESS(label = "通知使用权"),
+    CALENDAR(
+        label = "日历",
+        androidPermissions = listOf(
+            Manifest.permission.READ_CALENDAR,
+            Manifest.permission.WRITE_CALENDAR
+        )
+    ),
+    LOCATION(
+        label = "定位",
+        androidPermissions = listOf(Manifest.permission.ACCESS_COARSE_LOCATION)
+    ),
+    CAMERA(
+        label = "相机",
+        androidPermissions = listOf(Manifest.permission.CAMERA)
+    ),
+    AUDIO(
+        label = "麦克风",
+        androidPermissions = listOf(Manifest.permission.RECORD_AUDIO)
+    ),
+    CONTACTS(
+        label = "通讯录",
+        androidPermissions = listOf(Manifest.permission.READ_CONTACTS)
+    ),
+    SMS(
+        label = "短信",
+        androidPermissions = listOf(
+            Manifest.permission.READ_SMS,
+            Manifest.permission.SEND_SMS
+        )
+    ),
+    CALLS(
+        label = "通话",
+        androidPermissions = listOf(
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.CALL_PHONE
+        )
+    )
+}
+
 @Serializable
 enum class CapabilityId(
     val displayName: String,
     val subtitle: String,
     val tools: List<String>,
     val defaultEnabled: Boolean,
-    val androidPermissions: List<String> = emptyList(),
+    val requiredPermissions: List<PermissionId> = emptyList(),
     val minApiLevel: Int = 29,
-    val isHighRisk: Boolean = false,
-    val requiresNotificationAccess: Boolean = false
+    val isHighRisk: Boolean = false
 ) {
     SCREEN_CONTROL(
         displayName = "屏幕操控",
         subtitle = "观察屏幕、点击、滑动、输入与应用启动",
         tools = listOf("observe", "act", "type", "key", "launch", "display"),
-        defaultEnabled = true
+        defaultEnabled = true,
+        requiredPermissions = listOf(PermissionId.SHIZUKU)
     ),
     SHELL(
         displayName = "Shell 与系统",
         subtitle = "执行命令行与读取设备信息",
         tools = listOf("shell", "device_info"),
         defaultEnabled = true,
+        requiredPermissions = listOf(PermissionId.SHIZUKU),
         isHighRisk = true
     ),
     APP_FUNCTIONS(
@@ -40,19 +89,21 @@ enum class CapabilityId(
         subtitle = "读取、回复、清除与发送系统通知",
         tools = listOf("notifications"),
         defaultEnabled = true,
-        requiresNotificationAccess = true
+        requiredPermissions = listOf(PermissionId.NOTIFICATION_ACCESS)
     ),
     CLIPBOARD(
         displayName = "剪贴板",
         subtitle = "读取与写入系统剪贴板",
         tools = listOf("clipboard"),
-        defaultEnabled = true
+        defaultEnabled = true,
+        requiredPermissions = listOf(PermissionId.SHIZUKU)
     ),
     FILES(
         displayName = "文件传输",
         subtitle = "上传与下载手机本地文件",
         tools = listOf("file_transfer"),
         defaultEnabled = true,
+        requiredPermissions = listOf(PermissionId.SHIZUKU),
         isHighRisk = true
     ),
     CALENDAR(
@@ -60,10 +111,7 @@ enum class CapabilityId(
         subtitle = "读取与创建本地日程",
         tools = listOf("calendar"),
         defaultEnabled = true,
-        androidPermissions = listOf(
-            Manifest.permission.READ_CALENDAR,
-            Manifest.permission.WRITE_CALENDAR
-        )
+        requiredPermissions = listOf(PermissionId.CALENDAR)
     ),
     ALARM(
         displayName = "闹钟与计时",
@@ -76,7 +124,7 @@ enum class CapabilityId(
         subtitle = "获取当前位置信息",
         tools = listOf("location_get"),
         defaultEnabled = false,
-        androidPermissions = listOf(Manifest.permission.ACCESS_COARSE_LOCATION)
+        requiredPermissions = listOf(PermissionId.LOCATION)
     ),
     SENSORS(
         displayName = "传感器",
@@ -89,42 +137,42 @@ enum class CapabilityId(
         subtitle = "按需拍照与录制视频",
         tools = listOf("camera"),
         defaultEnabled = false,
-        androidPermissions = listOf(Manifest.permission.CAMERA)
+        requiredPermissions = listOf(PermissionId.CAMERA)
     ),
     AUDIO(
         displayName = "麦克风",
         subtitle = "录制语音备忘",
         tools = listOf("audio"),
         defaultEnabled = false,
-        androidPermissions = listOf(Manifest.permission.RECORD_AUDIO)
+        requiredPermissions = listOf(PermissionId.AUDIO)
     ),
     CONTACTS(
         displayName = "通讯录",
         subtitle = "检索联系人信息",
         tools = listOf("contacts_search"),
         defaultEnabled = false,
-        androidPermissions = listOf(Manifest.permission.READ_CONTACTS)
+        requiredPermissions = listOf(PermissionId.CONTACTS)
     ),
     SMS(
         displayName = "短信",
         subtitle = "读取与发送短信",
         tools = listOf("sms"),
         defaultEnabled = false,
-        androidPermissions = listOf(
-            Manifest.permission.READ_SMS,
-            Manifest.permission.SEND_SMS
-        )
+        requiredPermissions = listOf(PermissionId.SMS)
     ),
     CALLS(
         displayName = "通话",
         subtitle = "查询通话记录与拨号",
         tools = listOf("calls"),
         defaultEnabled = false,
-        androidPermissions = listOf(
-            Manifest.permission.READ_CALL_LOG,
-            Manifest.permission.CALL_PHONE
-        )
+        requiredPermissions = listOf(PermissionId.CALLS)
     );
+
+    val androidPermissions: List<String>
+        get() = requiredPermissions.flatMap { it.androidPermissions }
+
+    val requiresNotificationAccess: Boolean
+        get() = PermissionId.NOTIFICATION_ACCESS in requiredPermissions
 
     fun isAvailableOnDevice(): Boolean = Build.VERSION.SDK_INT >= minApiLevel
 }

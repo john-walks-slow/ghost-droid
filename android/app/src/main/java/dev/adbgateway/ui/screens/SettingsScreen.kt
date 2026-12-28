@@ -101,9 +101,8 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val missingCount = remember(refreshTick, shizukuState) {
-        (if (shizukuState == ShizukuState.CONNECTED) 0 else 1) +
-            PermissionChecker.missingOptionalPermissions(ctx).size
+    val missingCount = remember(refreshTick, cfg, shizukuState) {
+        PermissionChecker.missingActivePermissions(ctx, cfg, shizukuState).size
     }
     val enabledCaps = cfg.capabilities.enabledCount()
     val totalCaps = CapabilityId.entries.size

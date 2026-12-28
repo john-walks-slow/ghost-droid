@@ -1,6 +1,5 @@
 package dev.adbgateway.ui.screens
 
-import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -31,25 +30,30 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import dev.adbgateway.AdbGatewayApp
 import dev.adbgateway.config.CapabilityId
+import dev.adbgateway.config.PermissionId
+import dev.adbgateway.shizuku.ShizukuState
 import dev.adbgateway.ui.theme.CapabilityIcon
 import dev.adbgateway.ui.theme.GhostGroupDivider
 import dev.adbgateway.ui.theme.SettingsGroupCard
-import kotlinx.coroutines.launch
+import dev.adbgateway.ui.theme.ghostWarningColor
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -61,27 +65,28 @@ fun CapabilitiesScreen(
 ) {
     val app = AdbGatewayApp.instance
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
     val cfg by app.configStore.config.collectAsState()
+    val shizukuState by app.shizukuManager.state.collectAsState()
 
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
-    var pendingPermCap by remember { mutableStateOf<Pair<CapabilityId, Boolean>?>(null) }
+    var refreshTick by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                app.shizukuManager.refreshState()
+                refreshTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        val pending = pendingPermCap
-        pendingPermCap = null
-        if (pending != null) {
-            val (cap, isApi) = pending
-            val granted = results.values.all { it }
-            if (granted) {
-                if (isApi) app.configStore.setApiCapability(cap, true)
-                else app.configStore.setCapability(cap, true)
-            } else {
-                scope.launch { snackbarHostState.showSnackbar("未授予所需权限") }
-            }
-        }
+    ) {
+        refreshTick++
     }
 
     val isApiTab = selectedTab == 1
@@ -146,13 +151,43 @@ fun CapabilitiesScreen(
                         } else {
                             cfg.capabilities.isEnabled(cap)
                         }
+                        val missingPerms = remember(refreshTick, shizukuState, cap) {
+                            PermissionChecker.missingForCapability(ctx, cap, shizukuState)
+                        }
+                        val isCheckingShizuku = shizukuState == ShizukuState.BINDING &&
+                            missingPerms.size == 1 &&
+                            missingPerms.first() == PermissionId.SHIZUKU
+                        val showMissingWarning = checked && missingPerms.isNotEmpty() && !isCheckingShizuku
+
+                        val missingText = if (showMissingWarning) {
+                            val first = missingPerms.first()
+                            when {
+                                first == PermissionId.SHIZUKU && shizukuState == ShizukuState.NOT_RUNNING -> "Shizuku 未运行"
+                                first == PermissionId.SHIZUKU && shizukuState == ShizukuState.PERMISSION_REQUIRED -> "Shizuku 未授权"
+                                else -> "缺少 ${missingPerms.joinToString("、") { it.label }}"
+                            }
+                        } else {
+                            null
+                        }
+
+                        val rowClick: (() -> Unit)? = when {
+                            showMissingWarning -> {
+                                {
+                                    PermissionChecker.openPermissionGrant(
+                                        context = ctx,
+                                        permission = missingPerms.first(),
+                                        shizukuState = shizukuState,
+                                        onRequestShizuku = { app.shizukuManager.requestPermission() },
+                                        onRequestRuntime = { permLauncher.launch(it) }
+                                    )
+                                }
+                            }
+                            cap == CapabilityId.APP_FUNCTIONS && !isApiTab -> onOpenAppFunctions
+                            else -> null
+                        }
 
                         ListItem(
-                            modifier = if (cap == CapabilityId.APP_FUNCTIONS && !isApiTab) {
-                                Modifier.clickable(onClick = onOpenAppFunctions)
-                            } else {
-                                Modifier
-                            },
+                            modifier = if (rowClick != null) Modifier.clickable(onClick = rowClick) else Modifier,
                             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                             leadingContent = {
                                 CapabilityIcon(
@@ -160,6 +195,7 @@ fun CapabilitiesScreen(
                                     enabled = checked,
                                     tint = when {
                                         !available -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                        showMissingWarning -> ghostWarningColor()
                                         checked -> MaterialTheme.colorScheme.primary
                                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                                     }
@@ -176,11 +212,21 @@ fun CapabilitiesScreen(
                                 )
                             },
                             supportingContent = {
-                                Text(
-                                    text = if (!cap.isAvailableOnDevice()) "需要 Android 16" else cap.subtitle,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = if (!cap.isAvailableOnDevice()) "需要 Android 16" else cap.subtitle,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (missingText != null) {
+                                        Text(
+                                            text = missingText,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = ghostWarningColor()
+                                        )
+                                    }
+                                }
                             },
                             trailingContent = {
                                 Row(
@@ -197,16 +243,17 @@ fun CapabilitiesScreen(
                                         enabled = available,
                                         onCheckedChange = { wantOn ->
                                             if (!available) return@Switch
-                                            val missing = cap.androidPermissions.filter { perm ->
-                                                ctx.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
-                                            }
-                                            if (wantOn && missing.isNotEmpty()) {
-                                                pendingPermCap = cap to isApiTab
-                                                permLauncher.launch(missing.toTypedArray())
-                                            } else if (isApiTab) {
+                                            // Always honor the toggle; missing permissions highlight in amber
+                                            if (isApiTab) {
                                                 app.configStore.setApiCapability(cap, wantOn)
                                             } else {
                                                 app.configStore.setCapability(cap, wantOn)
+                                            }
+                                            if (wantOn && missingPerms.isNotEmpty()) {
+                                                val firstMissing = missingPerms.first()
+                                                if (firstMissing.androidPermissions.isNotEmpty()) {
+                                                    permLauncher.launch(firstMissing.androidPermissions.toTypedArray())
+                                                }
                                             }
                                         }
                                     )
