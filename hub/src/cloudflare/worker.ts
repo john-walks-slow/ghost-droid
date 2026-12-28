@@ -241,7 +241,7 @@ export class HubDurableObject implements DeviceBridge {
       return Response.json({
         status: "ok",
         service: SERVER_INFO.name,
-        version: "0.4.0",
+        version: "0.7.0",
         pairing_code_enabled: true,
         runtime: "cloudflare-workers-hibernatable",
         connectedDevices: this.getRegisteredSockets().length,
