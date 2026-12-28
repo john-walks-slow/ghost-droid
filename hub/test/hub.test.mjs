@@ -128,7 +128,7 @@ test("v0.3 NodeHub: Reverse WSS multi-device auto-registration + Streamable HTTP
     assert.ok(sid);
     const initJson = await initResp.json();
     assert.equal(initJson.result.serverInfo.name, "ghostdroid-hub");
-    assert.equal(initJson.result.serverInfo.version, "0.5.1");
+    assert.equal(initJson.result.serverInfo.version, "0.8.0");
     assert.ok(initJson.result.instructions.includes("GhostDroid controls a real Android device via Shizuku (UID 2000)."));
     assert.ok(initJson.result.instructions.includes("CAPABILITY_DISABLED"));
     assert.ok(initJson.result.instructions.includes("HUMAN_TAKEOVER_ACTIVE"));
