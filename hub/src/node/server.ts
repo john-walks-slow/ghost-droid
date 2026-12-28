@@ -35,13 +35,16 @@ import {
 } from "../core/pairing.js";
 import {
   buildPairingUri,
+  DeviceRpcError,
   type AgentInboundMessage,
   type DeviceBridge,
   type DeviceMeta,
   type HubRuntimeConfig,
   type JsonRpcRequest,
   type RpcRequestMessage,
+  type RpcSurface,
 } from "../core/protocol.js";
+import { handleRestRequest, REST_CORS_HEADERS } from "../core/rest.js";
 
 export interface NodeHubOptions {
   host?: string;
@@ -129,11 +132,18 @@ export class NodeHub implements DeviceBridge {
     deviceId: string | undefined,
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = 30_000
+    timeoutMs = 30_000,
+    surface?: RpcSurface
   ): Promise<unknown> {
     const target = this.resolveAgent(deviceId);
     const reqId = crypto.randomUUID();
-    const frame: RpcRequestMessage = { type: "rpc_req", id: reqId, method, params };
+    const frame: RpcRequestMessage = {
+      type: "rpc_req",
+      id: reqId,
+      method,
+      params,
+      ...(surface ? { surface } : {}),
+    };
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -235,7 +245,7 @@ export class NodeHub implements DeviceBridge {
         if (msg.ok) {
           pending.resolve(msg.result);
         } else {
-          pending.reject(new Error(msg.error || msg.errorCode || "Device RPC failed"));
+          pending.reject(new DeviceRpcError(msg.error || msg.errorCode || "Device RPC failed", msg.errorCode));
         }
       }
     });
@@ -328,13 +338,30 @@ export class NodeHub implements DeviceBridge {
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
     if (req.method === "OPTIONS") {
-      res.writeHead(204, {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id",
-      });
+      res.writeHead(204, REST_CORS_HEADERS);
       res.end();
       return;
+    }
+
+    if (path === "/api/v1" || path.startsWith("/api/v1/")) {
+      const auth = req.headers.authorization ?? "";
+      const isAuthorized = auth.startsWith("Bearer ") && safeEqual(auth.slice(7).trim(), this.opts.hubAuthToken);
+      const deviceHeader =
+        typeof req.headers["x-ghostdroid-device"] === "string"
+          ? req.headers["x-ghostdroid-device"]
+          : undefined;
+      const resp = await handleRestRequest(this, {
+        method: req.method ?? "GET",
+        path,
+        url,
+        isAuthorized,
+        deviceHeader,
+        readBodyText: () => this.readBody(req),
+      });
+      if (resp) {
+        this.sendJson(res, resp.status, resp.body, resp.headers);
+        return;
+      }
     }
 
     if (req.method === "GET" && path === "/health") {

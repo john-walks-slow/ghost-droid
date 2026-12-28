@@ -27,13 +27,16 @@ import {
 } from "../core/pairing.js";
 import {
   buildPairingUri,
+  DeviceRpcError,
   type AgentInboundMessage,
   type DeviceBridge,
   type DeviceMeta,
   type HubRuntimeConfig,
   type JsonRpcRequest,
   type RpcRequestMessage,
+  type RpcSurface,
 } from "../core/protocol.js";
+import { handleRestRequest, REST_CORS_HEADERS } from "../core/rest.js";
 
 interface Env {
   HUB: DurableObjectNamespace;
@@ -171,7 +174,8 @@ export class HubDurableObject implements DeviceBridge {
     deviceId: string | undefined,
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = 30_000
+    timeoutMs = 30_000,
+    surface?: RpcSurface
   ): Promise<unknown> {
     const sockets = this.getRegisteredSockets();
     const target = deviceId ? sockets.find((s) => s.meta.deviceId === deviceId) : sockets[0];
@@ -182,7 +186,13 @@ export class HubDurableObject implements DeviceBridge {
       );
     }
     const reqId = crypto.randomUUID();
-    const frame: RpcRequestMessage = { type: "rpc_req", id: reqId, method, params };
+    const frame: RpcRequestMessage = {
+      type: "rpc_req",
+      id: reqId,
+      method,
+      params,
+      ...(surface ? { surface } : {}),
+    };
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(reqId);
@@ -206,12 +216,24 @@ export class HubDurableObject implements DeviceBridge {
     if (request.method === "OPTIONS") {
       return new Response(null, {
         status: 204,
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id",
-        },
+        headers: REST_CORS_HEADERS,
       });
+    }
+
+    if (path === "/api/v1" || path.startsWith("/api/v1/")) {
+      const auth = request.headers.get("Authorization") ?? "";
+      const isAuthorized = auth.startsWith("Bearer ") && auth.slice(7).trim() === this.env.HUB_AUTH_TOKEN;
+      const resp = await handleRestRequest(this, {
+        method: request.method,
+        path,
+        url,
+        isAuthorized,
+        deviceHeader: request.headers.get("X-GhostDroid-Device"),
+        readBodyText: () => request.text(),
+      });
+      if (resp) {
+        return Response.json(resp.body, { status: resp.status, headers: resp.headers });
+      }
     }
 
     if (path === "/health" && request.method === "GET") {
@@ -612,7 +634,7 @@ export class HubDurableObject implements DeviceBridge {
       clearTimeout(pending.timer);
       this.pending.delete(msg.id);
       if (msg.ok) pending.resolve(msg.result);
-      else pending.reject(new Error(msg.error || msg.errorCode || "Device RPC failed"));
+      else pending.reject(new DeviceRpcError(msg.error || msg.errorCode || "Device RPC failed", msg.errorCode));
     }
   }
 

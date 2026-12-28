@@ -462,3 +462,282 @@ test("v0.6.1 NodeHub: /blob relay PUT/POST/GET/DELETE, auth modes, capability UR
     await hub.close();
   }
 });
+
+test("v0.7.0 NodeHub: REST API v1 endpoints, surface='api' forwarding, aliases, CORS, and error mapping", async () => {
+  const seenFrames = [];
+
+  function connectApiMockDevice(wsUrl, deviceId, model, token) {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      ws.on("open", () => {
+        ws.send(JSON.stringify({
+          type: "register",
+          deviceId,
+          token,
+          model,
+          androidVersion: "16",
+          shizukuConnected: true,
+          appVersion: "0.7.0",
+        }));
+      });
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === "registered") {
+          resolve(ws);
+          return;
+        }
+        if (msg.type === "rpc_req") {
+          seenFrames.push({ deviceId, frame: msg });
+          if (msg.method === "tools_list") {
+            ws.send(JSON.stringify({
+              type: "rpc_res",
+              id: msg.id,
+              ok: true,
+              result: { tools: [{ name: "observe" }, { name: "sms" }, { name: "shell" }] },
+            }));
+          } else if (msg.method === "sms") {
+            ws.send(JSON.stringify({
+              type: "rpc_res",
+              id: msg.id,
+              ok: true,
+              result: { ok: true, model, messages: [{ otp: "123456" }], receivedParams: msg.params },
+            }));
+          } else if (msg.method === "err_api_disabled") {
+            ws.send(JSON.stringify({
+              type: "rpc_res",
+              id: msg.id,
+              ok: false,
+              errorCode: "API_DISABLED",
+              error: "REST API server is disabled in GhostDroid Settings.",
+            }));
+          } else if (msg.method === "err_cap_disabled") {
+            ws.send(JSON.stringify({
+              type: "rpc_res",
+              id: msg.id,
+              ok: false,
+              errorCode: "CAPABILITY_DISABLED",
+              error: "Capability 'camera' is disabled.",
+            }));
+          } else if (msg.method === "err_unknown") {
+            ws.send(JSON.stringify({
+              type: "rpc_res",
+              id: msg.id,
+              ok: false,
+              errorCode: "-32601",
+              error: "Method not found",
+            }));
+          } else if (msg.method === "err_invalid") {
+            ws.send(JSON.stringify({
+              type: "rpc_res",
+              id: msg.id,
+              ok: false,
+              errorCode: "-32602",
+              error: "Missing required param 'action'",
+            }));
+          } else if (msg.method === "err_generic") {
+            ws.send(JSON.stringify({
+              type: "rpc_res",
+              id: msg.id,
+              ok: false,
+              errorCode: "INTERNAL_FAIL",
+              error: "Something went wrong",
+            }));
+          }
+        }
+      });
+      ws.on("error", reject);
+    });
+  }
+
+  const hub = new NodeHub({
+    host: "127.0.0.1",
+    port: 0,
+    hubAuthToken: "hub-secret",
+    deviceEnrollToken: "dev-secret",
+  });
+  const { port } = await hub.listen();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const wsUrl = `ws://127.0.0.1:${port}/agent/ws`;
+  const authHeaders = {
+    Authorization: "Bearer hub-secret",
+    "Content-Type": "application/json",
+  };
+
+  let phoneWs;
+  let tabletWs;
+
+  try {
+    // 1. Public health endpoint (no auth required)
+    const healthRes = await fetch(`${baseUrl}/api/v1/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.deepEqual(healthJson, {
+      ok: true,
+      service: "ghostdroid-hub",
+      version: "0.7.0",
+      endpoints: { mcp: "/mcp", rest: "/api/v1", blob: "/blob" },
+    });
+
+    // 2. OPTIONS preflight includes X-GhostDroid-Device
+    const optRes = await fetch(`${baseUrl}/api/v1/tools`, { method: "OPTIONS" });
+    assert.equal(optRes.status, 204);
+    assert.ok(optRes.headers.get("access-control-allow-headers")?.includes("X-GhostDroid-Device"));
+
+    // 3. Auth required on /api/v1/devices
+    const unauthRes = await fetch(`${baseUrl}/api/v1/devices`);
+    assert.equal(unauthRes.status, 401);
+    const unauthJson = await unauthRes.json();
+    assert.equal(unauthJson.ok, false);
+    assert.equal(unauthJson.error.code, "UNAUTHORIZED");
+
+    // 4. Zero devices connected -> convenience routes return 503 DEVICE_OFFLINE
+    const zeroToolsRes = await fetch(`${baseUrl}/api/v1/tools`, { headers: authHeaders });
+    assert.equal(zeroToolsRes.status, 503);
+    assert.equal((await zeroToolsRes.json()).error.code, "DEVICE_OFFLINE");
+
+    const zeroCallRes = await fetch(`${baseUrl}/api/v1/tools/sms`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ action: "list" }),
+    });
+    assert.equal(zeroCallRes.status, 503);
+    assert.equal((await zeroCallRes.json()).error.code, "DEVICE_OFFLINE");
+
+    // 5. Connect 1 device -> GET /api/v1/devices + single-device auto-select works
+    phoneWs = await connectApiMockDevice(wsUrl, "phone", "Pixel 10", "dev-secret");
+
+    const devsRes = await fetch(`${baseUrl}/api/v1/devices`, { headers: authHeaders });
+    assert.equal(devsRes.status, 200);
+    const devsJson = await devsRes.json();
+    assert.equal(devsJson.ok, true);
+    assert.equal(devsJson.devices.length, 1);
+    assert.equal(devsJson.devices[0].deviceId, "phone");
+    assert.equal(devsJson.devices[0].model, "Pixel 10");
+
+    // GET /api/v1/devices/phone/tools forwards surface: "api"
+    const toolsRes = await fetch(`${baseUrl}/api/v1/devices/phone/tools`, { headers: authHeaders });
+    assert.equal(toolsRes.status, 200);
+    const toolsJson = await toolsRes.json();
+    assert.equal(toolsJson.ok, true);
+    assert.equal(toolsJson.device, "phone");
+    assert.equal(toolsJson.tools.length, 3);
+    assert.equal(seenFrames.at(-1).frame.method, "tools_list");
+    assert.equal(seenFrames.at(-1).frame.surface, "api");
+
+    // Convenience single-device GET /api/v1/tools
+    const singleToolsRes = await fetch(`${baseUrl}/api/v1/tools`, { headers: authHeaders });
+    assert.equal(singleToolsRes.status, 200);
+    assert.equal((await singleToolsRes.json()).device, "phone");
+
+    // Convenience single-device POST /api/v1/tools/sms
+    const singleCallRes = await fetch(`${baseUrl}/api/v1/tools/sms`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ action: "list", limit: 5 }),
+    });
+    assert.equal(singleCallRes.status, 200);
+    const singleCallJson = await singleCallRes.json();
+    assert.equal(singleCallJson.ok, true);
+    assert.equal(singleCallJson.device, "phone");
+    assert.equal(singleCallJson.tool, "sms");
+    assert.equal(singleCallJson.result.messages[0].otp, "123456");
+    assert.equal(seenFrames.at(-1).frame.surface, "api");
+
+    // Empty body treated as {}
+    const emptyBodyRes = await fetch(`${baseUrl}/api/v1/devices/phone/tools/sms`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    assert.equal(emptyBodyRes.status, 200);
+    const emptyBodyJson = await emptyBodyRes.json();
+    assert.deepEqual(emptyBodyJson.result.receivedParams, {});
+    assert.equal(seenFrames.at(-1).frame.surface, "api");
+
+    // Invalid JSON -> 400 INVALID_JSON
+    const badJsonRes = await fetch(`${baseUrl}/api/v1/devices/phone/tools/sms`, {
+      method: "POST",
+      headers: authHeaders,
+      body: "{bad",
+    });
+    assert.equal(badJsonRes.status, 400);
+    assert.equal((await badJsonRes.json()).error.code, "INVALID_JSON");
+
+    // Error status mappings
+    const apiDisRes = await fetch(`${baseUrl}/api/v1/devices/phone/tools/err_api_disabled`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    assert.equal(apiDisRes.status, 503);
+    assert.equal((await apiDisRes.json()).error.code, "API_DISABLED");
+
+    const capDisRes = await fetch(`${baseUrl}/api/v1/devices/phone/tools/err_cap_disabled`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    assert.equal(capDisRes.status, 403);
+    assert.equal((await capDisRes.json()).error.code, "CAPABILITY_DISABLED");
+
+    const unkRes = await fetch(`${baseUrl}/api/v1/devices/phone/tools/err_unknown`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    assert.equal(unkRes.status, 404);
+    assert.equal((await unkRes.json()).error.code, "UNKNOWN_TOOL");
+
+    const invRes = await fetch(`${baseUrl}/api/v1/devices/phone/tools/err_invalid`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    assert.equal(invRes.status, 400);
+    assert.equal((await invRes.json()).error.code, "INVALID_PARAMS");
+
+    const genRes = await fetch(`${baseUrl}/api/v1/devices/phone/tools/err_generic`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    assert.equal(genRes.status, 422);
+    assert.equal((await genRes.json()).error.code, "INTERNAL_FAIL");
+
+    // Offline explicit device -> 503 DEVICE_OFFLINE
+    const offlineRes = await fetch(`${baseUrl}/api/v1/devices/missing/tools/sms`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    assert.equal(offlineRes.status, 503);
+    assert.equal((await offlineRes.json()).error.code, "DEVICE_OFFLINE");
+
+    // 6. Connect second device -> ambiguous convenience route returns 400, header/query disambiguate
+    tabletWs = await connectApiMockDevice(wsUrl, "tablet", "Pad 7", "dev-secret");
+
+    const ambigRes = await fetch(`${baseUrl}/api/v1/tools/sms`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    assert.equal(ambigRes.status, 400);
+    const ambigJson = await ambigRes.json();
+    assert.equal(ambigJson.error.code, "AMBIGUOUS_DEVICE");
+    assert.ok(ambigJson.error.message.includes("phone"));
+    assert.ok(ambigJson.error.message.includes("tablet"));
+
+    const hdrRes = await fetch(`${baseUrl}/api/v1/tools/sms`, {
+      method: "POST",
+      headers: { ...authHeaders, "X-GhostDroid-Device": "tablet" },
+      body: JSON.stringify({ action: "list" }),
+    });
+    assert.equal(hdrRes.status, 200);
+    assert.equal((await hdrRes.json()).device, "tablet");
+
+    const qryRes = await fetch(`${baseUrl}/api/v1/tools/sms?device=phone`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ action: "list" }),
+    });
+    assert.equal(qryRes.status, 200);
+    assert.equal((await qryRes.json()).device, "phone");
+  } finally {
+    phoneWs?.close();
+    tabletWs?.close();
+    await hub.close();
+  }
+});
+
