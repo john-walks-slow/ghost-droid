@@ -39,6 +39,15 @@ import {
   type RpcRequestMessage,
   type RpcSurface,
 } from "../core/protocol.js";
+import {
+  buildWwwAuthenticateHeader,
+  handleOAuthRequest,
+  renderHubHomeHtml,
+  verifyClientBearerToken,
+  type OAuthAuthCodeRecord,
+  type OAuthClientRecord,
+  type OAuthStorage,
+} from "../core/oauth.js";
 import { handleRestRequest, REST_CORS_HEADERS } from "../core/rest.js";
 
 interface Env {
@@ -141,10 +150,33 @@ export class HubDurableObject implements DeviceBridge {
     return url.searchParams.get("token")?.trim() ?? "";
   }
 
-  private isAuthorizedForBlob(request: Request, url: URL): boolean {
+  private oauthStorage(): OAuthStorage {
+    const storage = this.state.storage;
+    return {
+      getClient: async (clientId) => (await storage.get<OAuthClientRecord>(`oauth_client:${clientId}`)) ?? null,
+      putClient: async (record) => {
+        await storage.put(`oauth_client:${record.clientId}`, record);
+      },
+      getAuthCode: async (code) => (await storage.get<OAuthAuthCodeRecord>(`oauth_code:${code}`)) ?? null,
+      putAuthCode: async (record) => {
+        await storage.put(`oauth_code:${record.code}`, record);
+      },
+      deleteAuthCode: async (code) => {
+        await storage.delete(`oauth_code:${code}`);
+      },
+    };
+  }
+
+  private async isAuthorizedClient(request: Request): Promise<boolean> {
+    const auth = request.headers.get("Authorization") ?? "";
+    if (!auth.startsWith("Bearer ")) return false;
+    return verifyClientBearerToken(auth.slice(7).trim(), this.env.HUB_AUTH_TOKEN);
+  }
+
+  private async isAuthorizedForBlob(request: Request, url: URL): Promise<boolean> {
     const token = this.extractToken(request, url);
     if (!token) return false;
-    if (token === this.env.HUB_AUTH_TOKEN) return true;
+    if (await verifyClientBearerToken(token, this.env.HUB_AUTH_TOKEN)) return true;
     if (this.env.DEVICE_ENROLL_TOKEN && token === this.env.DEVICE_ENROLL_TOKEN) return true;
     return false;
   }
@@ -266,9 +298,34 @@ export class HubDurableObject implements DeviceBridge {
       });
     }
 
+    if (path === "/" && request.method === "GET") {
+      return new Response(
+        renderHubHomeHtml(url.origin, this.getRegisteredSockets().length, "0.9.1"),
+        { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+      );
+    }
+
+    const oauthResp = await handleOAuthRequest(
+      {
+        method: request.method,
+        path,
+        origin: url.origin,
+        url,
+        headers: request.headers,
+        readBodyText: () => request.text(),
+      },
+      this.oauthStorage(),
+      this.env.HUB_AUTH_TOKEN
+    );
+    if (oauthResp) {
+      return new Response(oauthResp.body, {
+        status: oauthResp.status,
+        headers: oauthResp.headers,
+      });
+    }
+
     if (path === "/api/v1" || path.startsWith("/api/v1/")) {
-      const auth = request.headers.get("Authorization") ?? "";
-      const isAuthorized = auth.startsWith("Bearer ") && auth.slice(7).trim() === this.env.HUB_AUTH_TOKEN;
+      const isAuthorized = await this.isAuthorizedClient(request);
       const resp = await handleRestRequest(this, {
         method: request.method,
         path,
@@ -287,7 +344,8 @@ export class HubDurableObject implements DeviceBridge {
       return Response.json({
         status: "ok",
         service: SERVER_INFO.name,
-        version: "0.9.0",
+        version: "0.9.1",
+        oauth2_enabled: true,
         pairing_code_enabled: true,
         runtime: "cloudflare-workers-hibernatable",
         connectedDevices: this.getRegisteredSockets().length,
@@ -366,7 +424,7 @@ export class HubDurableObject implements DeviceBridge {
 
     // Temporary Binary Blob Relay (streaming SQLite-backed, 10-min TTL, max 64 MB)
     if (path === "/blob" && (request.method === "PUT" || request.method === "POST")) {
-      if (!this.isAuthorizedForBlob(request, url)) {
+      if (!(await this.isAuthorizedForBlob(request, url))) {
         return Response.json(
           { error: "Unauthorized" },
           { status: 401, headers: { "WWW-Authenticate": "Bearer" } }
@@ -540,7 +598,7 @@ export class HubDurableObject implements DeviceBridge {
       }
 
       if (request.method === "DELETE") {
-        if (!this.isAuthorizedForBlob(request, url)) {
+        if (!(await this.isAuthorizedForBlob(request, url))) {
           return Response.json(
             { error: "Unauthorized" },
             { status: 401, headers: { "WWW-Authenticate": "Bearer" } }
@@ -563,9 +621,15 @@ export class HubDurableObject implements DeviceBridge {
       return Response.json({ error: "Method not allowed" }, { status: 405 });
     }
 
-    const auth = request.headers.get("Authorization") ?? "";
-    if (!auth.startsWith("Bearer ") || auth.slice(7).trim() !== this.env.HUB_AUTH_TOKEN) {
-      return Response.json({ error: "Unauthorized" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+    if (!(await this.isAuthorizedClient(request))) {
+      const wwwAuth =
+        path === "/mcp" || /^\/d\/[^/]+\/mcp$/.test(path)
+          ? buildWwwAuthenticateHeader(url.origin, path)
+          : "Bearer";
+      return Response.json(
+        { error: "Unauthorized" },
+        { status: 401, headers: { ...REST_CORS_HEADERS, "WWW-Authenticate": wwwAuth } }
+      );
     }
 
     if (path === "/pair/code" && request.method === "POST") {

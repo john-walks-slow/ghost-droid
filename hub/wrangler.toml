@@ -14,6 +14,5 @@ new_sqlite_classes = ["HubDurableObject"]
 [vars]
 ADB_GW_GUARDRAIL_MODE = "off"
 ADB_GW_PREFERRED_DISPLAY = "virtual"
-# Set secrets via:
+# Required secret (prompted automatically by Deploy to Cloudflare via .dev.vars.example):
 #   wrangler secret put HUB_AUTH_TOKEN
-#   wrangler secret put DEVICE_ENROLL_TOKEN

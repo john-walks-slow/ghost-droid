@@ -17,5 +17,12 @@
     "@types/node": "^20.17.0",
     "@types/ws": "^8.5.13",
     "typescript": "^5.6.3"
+  },
+  "cloudflare": {
+    "bindings": {
+      "HUB_AUTH_TOKEN": {
+        "description": "Strong secret password/token shared by your GhostDroid Android app and AI clients (e.g. generate with `openssl rand -hex 24`)."
+      }
+    }
   }
 }

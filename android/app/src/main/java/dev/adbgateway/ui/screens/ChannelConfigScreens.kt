@@ -230,14 +230,16 @@ fun RemoteConfigScreen(
                         value = hubWsUrl,
                         onValueChange = { hubWsUrl = it },
                         label = { Text("Hub 地址") },
-                        placeholder = { Text("wss://example.com/agent/ws") },
+                        placeholder = { Text("https://your-hub.workers.dev") },
+                        supportingText = { Text("支持直接粘贴 https:// 或 wss:// 地址") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = deviceToken,
                         onValueChange = { deviceToken = it },
-                        label = { Text("设备密钥") },
+                        label = { Text("访问密钥 (HUB_AUTH_TOKEN)") },
+                        placeholder = { Text("填写部署 Hub 时设置的密钥") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -257,16 +259,17 @@ fun RemoteConfigScreen(
                         Button(
                             modifier = Modifier.weight(1f),
                             onClick = {
-                                val trimmedUrl = hubWsUrl.trim()
+                                val normalizedUrl = ClientSnippetBuilder.normalizeHubWsUrl(hubWsUrl)
                                 val trimmedToken = deviceToken.trim()
                                 val trimmedName = deviceName.trim().ifBlank { cfg.deviceName }
-                                if (!(trimmedUrl.startsWith("ws://") || trimmedUrl.startsWith("wss://")) || trimmedToken.isBlank()) {
-                                    scope.launch { snackbarHostState.showSnackbar("请填写有效的地址与密钥") }
+                                if (normalizedUrl == null || trimmedToken.isBlank()) {
+                                    scope.launch { snackbarHostState.showSnackbar("请填写有效的 Hub 地址与访问密钥") }
                                     return@Button
                                 }
                                 val updated = cfg.copy(
-                                    hubWsUrl = trimmedUrl,
+                                    hubWsUrl = normalizedUrl,
                                     deviceToken = trimmedToken,
+                                    hubAuthToken = trimmedToken,
                                     deviceName = trimmedName
                                 ).withChannel(GatewayConfig.CHANNEL_REMOTE)
                                 app.configStore.save(updated)
@@ -333,7 +336,7 @@ fun RemoteConfigScreen(
                 OutlinedButton(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
-                        val updated = cfg.copy(hubWsUrl = "", deviceToken = "")
+                        val updated = cfg.copy(hubWsUrl = "", deviceToken = "", hubAuthToken = "")
                         app.configStore.save(updated)
                         if (running && updated.isRemoteMode()) {
                             GatewayForegroundService.stop(ctx)

@@ -4,6 +4,7 @@ import android.net.Uri
 import java.net.URLEncoder
 
 enum class McpClientKind(val label: String, val hint: String) {
+    WEB_OAUTH("Claude / ChatGPT 网页", "在网页端添加 Custom Connector，填入此地址后输入 HUB_AUTH_TOKEN 完成 OAuth 授权"),
     UNIVERSAL_JSON("Cursor / 通用", "写入 MCP 客户端配置文件"),
     CLAUDE_CODE("Claude Code", "在终端运行此命令"),
     CODEX("Codex CLI", "添加到 ~/.codex/config.toml"),
@@ -16,6 +17,26 @@ object ClientSnippetBuilder {
     const val DOCS_LAN_URL = "https://github.com/john-walks-slow/ghost-droid#readme"
     const val SKILL_DOWNLOAD_URL =
         "https://github.com/john-walks-slow/ghost-droid/releases/latest/download/ghostdroid-api-skill.zip"
+
+    /**
+     * Accepts any user-entered Hub URL (`https://my-hub.workers.dev`, `my-hub.workers.dev`,
+     * `http://192.168.1.5:8765`, or `wss://my-hub.workers.dev/agent/ws`) and normalizes it
+     * to a WebSocket endpoint (`wss://<host>/agent/ws` or `ws://<host>:<port>/agent/ws`).
+     */
+    fun normalizeHubWsUrl(rawInput: String): String? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return null
+        val withScheme = if ("://" in trimmed) trimmed else "https://$trimmed"
+        val uri = runCatching { Uri.parse(withScheme) }.getOrNull() ?: return null
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+        val wsScheme = when (uri.scheme?.lowercase()) {
+            "http", "ws" -> "ws"
+            "https", "wss" -> "wss"
+            else -> return null
+        }
+        val portPart = uri.port.takeIf { it > 0 && it != 80 && it != 443 }?.let { ":$it" }.orEmpty()
+        return "$wsScheme://$host$portPart/agent/ws"
+    }
 
     fun deriveRemoteHost(hubWsUrl: String): String {
         val trimmed = hubWsUrl.trim()
@@ -91,6 +112,8 @@ object ClientSnippetBuilder {
             .lowercase()
             .replace(Regex("[^a-z0-9_-]"), "-")
         return when (client) {
+            McpClientKind.WEB_OAUTH -> mcpUrl
+
             McpClientKind.UNIVERSAL_JSON -> """
                 {
                   "mcpServers": {

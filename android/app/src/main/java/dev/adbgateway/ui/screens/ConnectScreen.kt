@@ -189,7 +189,12 @@ fun ConnectScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        McpClientKind.entries.forEach { client ->
+                        val availableClients = if (isRemote) {
+                            McpClientKind.entries
+                        } else {
+                            McpClientKind.entries.filter { it != McpClientKind.WEB_OAUTH }
+                        }
+                        availableClients.forEach { client ->
                             FilterChip(
                                 selected = selectedClient == client,
                                 onClick = { selectedClient = client },

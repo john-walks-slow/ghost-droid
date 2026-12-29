@@ -95,7 +95,7 @@ test("v0.3 NodeHub: Reverse WSS multi-device auto-registration + Streamable HTTP
     // 1. Health shows 2 auto-registered devices
     const health = await (await fetch(`${baseUrl}/health`)).json();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.4.0");
+    assert.equal(health.version, "0.9.1");
     assert.equal(health.pairing_code_enabled, true);
     assert.equal(health.connectedDevices, 2);
 
@@ -916,6 +916,147 @@ test("v0.9.0 Unified HTTP-over-WSS proxy & multi-device routing (/d/:device/mcp 
   } finally {
     wsPixel.close();
     wsXiaomi.close();
+    await hub.close();
+  }
+});
+
+
+test("OAuth 2.1 + PKCE S256 full flow, dual-track Bearer, and WWW-Authenticate discovery", async () => {
+  const hub = new NodeHub({
+    host: "127.0.0.1",
+    port: 0,
+    hubAuthToken: "super-secret-master-key",
+    deviceEnrollToken: "super-secret-master-key",
+  });
+  const { port } = await hub.listen();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    // 1. Landing page returns 200 HTML
+    const homeRes = await fetch(`${base}/`);
+    assert.equal(homeRes.status, 200);
+    const homeHtml = await homeRes.text();
+    assert.ok(homeHtml.includes("GhostDroid Hub"));
+
+    // 2. Unauthenticated /mcp returns 401 with RFC 9728 resource_metadata
+    const unauthRes = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    });
+    assert.equal(unauthRes.status, 401);
+    const wwwAuth = unauthRes.headers.get("www-authenticate") || "";
+    assert.ok(wwwAuth.includes("resource_metadata="), `Expected resource_metadata in ${wwwAuth}`);
+
+    // 3. Discovery endpoints
+    const prRes = await fetch(`${base}/.well-known/oauth-protected-resource`);
+    assert.equal(prRes.status, 200);
+    const pr = await prRes.json();
+    assert.equal(pr.authorization_servers[0], base);
+
+    const asRes = await fetch(`${base}/.well-known/oauth-authorization-server`);
+    assert.equal(asRes.status, 200);
+    const asMeta = await asRes.json();
+    assert.equal(asMeta.registration_endpoint, `${base}/oauth/register`);
+
+    // 4. Dynamic client registration
+    const regRes = await fetch(`${base}/oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Claude Web Test",
+        redirect_uris: ["https://claude.ai/api/mcp/auth_callback"],
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const reg = await regRes.json();
+    assert.ok(reg.client_id.startsWith("gd_client_"));
+
+    // 5. PKCE S256 challenge + Authorize POST with wrong then right HUB_AUTH_TOKEN
+    const verifier = "test-pkce-verifier-0123456789abcdef0123456789abcdef";
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    const challenge = Buffer.from(digest).toString("base64url");
+
+    const badAuth = await fetch(`${base}/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      redirect: "manual",
+      body: new URLSearchParams({
+        client_id: reg.client_id,
+        redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+        state: "xyz123",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        scope: "mcp",
+        decision: "allow",
+        hub_token: "wrong-token",
+      }),
+    });
+    assert.equal(badAuth.status, 401);
+
+    const okAuth = await fetch(`${base}/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      redirect: "manual",
+      body: new URLSearchParams({
+        client_id: reg.client_id,
+        redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+        state: "xyz123",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        scope: "mcp",
+        decision: "allow",
+        hub_token: "super-secret-master-key",
+      }),
+    });
+    assert.equal(okAuth.status, 302);
+    const loc = new URL(okAuth.headers.get("location"));
+    assert.equal(loc.searchParams.get("state"), "xyz123");
+    const code = loc.searchParams.get("code");
+    assert.ok(code && code.startsWith("gd_code_"));
+
+    // 6. Exchange code -> access_token + refresh_token
+    const tokRes = await fetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: reg.client_id,
+        redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(tokRes.status, 200);
+    const tok = await tokRes.json();
+    assert.ok(tok.access_token.startsWith("gd_oa."));
+    assert.ok(tok.refresh_token.startsWith("gd_rt."));
+
+    // 7. Call /mcp with OAuth access_token
+    const mcpRes = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tok.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize" }),
+    });
+    assert.equal(mcpRes.status, 200);
+    const mcpBody = await mcpRes.json();
+    assert.ok(mcpBody.result?.serverInfo?.name);
+
+    // 8. Refresh token works (JSON body)
+    const refResJson = await fetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        grant_type: "refresh_token",
+        refresh_token: tok.refresh_token,
+      }),
+    });
+    assert.equal(refResJson.status, 200);
+    const refTok = await refResJson.json();
+    assert.ok(refTok.access_token.startsWith("gd_oa."));
+  } finally {
     await hub.close();
   }
 });

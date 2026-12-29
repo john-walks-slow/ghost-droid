@@ -7,6 +7,7 @@
  *   - GET  /health    (Liveness + connected device count)
  */
 import crypto from "node:crypto";
+if (!globalThis.crypto) { (globalThis as unknown as { crypto: unknown }).crypto = crypto.webcrypto; }
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -47,6 +48,15 @@ import {
   type RpcRequestMessage,
   type RpcSurface,
 } from "../core/protocol.js";
+import {
+  buildWwwAuthenticateHeader,
+  handleOAuthRequest,
+  renderHubHomeHtml,
+  verifyClientBearerToken,
+  type OAuthAuthCodeRecord,
+  type OAuthClientRecord,
+  type OAuthStorage,
+} from "../core/oauth.js";
 import { handleRestRequest, REST_CORS_HEADERS } from "../core/rest.js";
 
 export interface NodeHubOptions {
@@ -93,6 +103,8 @@ export class NodeHub implements DeviceBridge {
   private readonly pairingCodes = new Map<string, PairingCodeRecord>();
   private readonly pairRateLimits = new Map<string, PairingRateLimitRecord>();
   private readonly blobs = new Map<string, BlobMeta>();
+  private readonly oauthClients = new Map<string, OAuthClientRecord>();
+  private readonly oauthCodes = new Map<string, OAuthAuthCodeRecord>();
   private readonly blobDir = nodePath.join(os.tmpdir(), "ghostdroid-blobs");
   public readonly server: http.Server;
   private readonly wss: WebSocketServer;
@@ -314,22 +326,58 @@ export class NodeHub implements DeviceBridge {
     });
   }
 
-  private checkBearer(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+  private oauthStorage(): OAuthStorage {
+    return {
+      getClient: async (clientId) => this.oauthClients.get(clientId) ?? null,
+      putClient: async (record) => {
+        this.oauthClients.set(record.clientId, record);
+      },
+      getAuthCode: async (code) => this.oauthCodes.get(code) ?? null,
+      putAuthCode: async (record) => {
+        this.oauthCodes.set(record.code, record);
+      },
+      deleteAuthCode: async (code) => {
+        this.oauthCodes.delete(code);
+      },
+    };
+  }
+
+  private async isAuthorizedClient(req: http.IncomingMessage): Promise<boolean> {
     const auth = req.headers.authorization ?? "";
-    if (!auth.startsWith("Bearer ") || !safeEqual(auth.slice(7).trim(), this.opts.hubAuthToken)) {
-      this.sendJson(res, 401, { error: "Unauthorized: Bearer token required" }, { "WWW-Authenticate": "Bearer" });
+    if (!auth.startsWith("Bearer ")) return false;
+    return verifyClientBearerToken(
+      auth.slice(7).trim(),
+      this.opts.hubAuthToken,
+      Math.floor(this.opts.now() / 1000)
+    );
+  }
+
+  private async checkBearer(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    currentPath?: string
+  ): Promise<boolean> {
+    if (!(await this.isAuthorizedClient(req))) {
+      const isMcpPath = currentPath === "/mcp" || (!!currentPath && /^\/d\/[^/]+\/mcp$/.test(currentPath));
+      const wwwAuth = isMcpPath && currentPath
+        ? buildWwwAuthenticateHeader(this.resolveOrigin(req), currentPath)
+        : "Bearer";
+      this.sendJson(res, 401, { error: "Unauthorized: Bearer token required" }, { "WWW-Authenticate": wwwAuth });
       return false;
     }
     return true;
   }
 
-  private isAuthorizedForBlob(req: http.IncomingMessage, url: URL): boolean {
+  private async isAuthorizedForBlob(req: http.IncomingMessage, url: URL): Promise<boolean> {
     const auth = req.headers.authorization ?? "";
     const token = auth.startsWith("Bearer ")
       ? auth.slice(7).trim()
       : url.searchParams.get("token")?.trim() ?? "";
     if (!token) return false;
-    return safeEqual(token, this.opts.hubAuthToken) || safeEqual(token, this.opts.deviceEnrollToken);
+    if (await verifyClientBearerToken(token, this.opts.hubAuthToken, Math.floor(this.opts.now() / 1000))) {
+      return true;
+    }
+    return safeEqual(token, this.opts.deviceEnrollToken);
   }
 
   private resolveOrigin(req: http.IncomingMessage): string {
@@ -396,9 +444,49 @@ export class NodeHub implements DeviceBridge {
       return;
     }
 
+    const origin = this.resolveOrigin(req);
+
+    if (req.method === "GET" && path === "/") {
+      const html = Buffer.from(renderHubHomeHtml(origin, this.agents.size, "0.9.1"), "utf-8");
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": String(html.length),
+        "Cache-Control": "no-store",
+      });
+      res.end(html);
+      return;
+    }
+
+    const nodeHeaders = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === "string") nodeHeaders.set(k, v);
+      else if (Array.isArray(v)) nodeHeaders.set(k, v.join(", "));
+    }
+    const oauthResp = await handleOAuthRequest(
+      {
+        method: req.method ?? "GET",
+        path,
+        origin,
+        url,
+        headers: nodeHeaders,
+        readBodyText: () => this.readBody(req),
+      },
+      this.oauthStorage(),
+      this.opts.hubAuthToken,
+      this.opts.now()
+    );
+    if (oauthResp) {
+      const bodyBuf = Buffer.from(oauthResp.body, "utf-8");
+      res.writeHead(oauthResp.status, {
+        ...oauthResp.headers,
+        "Content-Length": String(bodyBuf.length),
+      });
+      res.end(bodyBuf);
+      return;
+    }
+
     if (path === "/api/v1" || path.startsWith("/api/v1/")) {
-      const auth = req.headers.authorization ?? "";
-      const isAuthorized = auth.startsWith("Bearer ") && safeEqual(auth.slice(7).trim(), this.opts.hubAuthToken);
+      const isAuthorized = await this.isAuthorizedClient(req);
       const deviceHeader =
         typeof req.headers["x-ghostdroid-device"] === "string"
           ? req.headers["x-ghostdroid-device"]
@@ -421,7 +509,8 @@ export class NodeHub implements DeviceBridge {
       this.sendJson(res, 200, {
         status: "ok",
         service: SERVER_INFO.name,
-        version: "0.4.0",
+        version: "0.9.1",
+        oauth2_enabled: true,
         pairing_code_enabled: true,
         transport: "streamable-http",
         connectedDevices: this.agents.size,
@@ -432,7 +521,7 @@ export class NodeHub implements DeviceBridge {
     }
 
     if (req.method === "POST" && path === "/pair/code") {
-      if (!this.checkBearer(req, res)) return;
+      if (!(await this.checkBearer(req, res, path))) return;
       const raw = await this.readBody(req);
       let body: { device_name?: string } = {};
       try {
@@ -553,7 +642,7 @@ export class NodeHub implements DeviceBridge {
     }
 
     if (req.method === "POST" && path === "/pair") {
-      if (!this.checkBearer(req, res)) return;
+      if (!(await this.checkBearer(req, res, path))) return;
       const raw = await this.readBody(req);
       let body: { name?: string; publicWsUrl?: string } = {};
       try {
@@ -580,7 +669,7 @@ export class NodeHub implements DeviceBridge {
         : "";
 
     if (directMcpMatch || (path === "/mcp" && pinnedDevice)) {
-      if (!this.checkBearer(req, res)) return;
+      if (!(await this.checkBearer(req, res, path))) return;
       try {
         const bodyText = req.method === "POST" ? await this.readBody(req) : "";
         const forwardHeaders: Record<string, string> = {};
@@ -615,7 +704,7 @@ export class NodeHub implements DeviceBridge {
     }
 
     if (path === "/mcp") {
-      if (!this.checkBearer(req, res)) return;
+      if (!(await this.checkBearer(req, res, path))) return;
 
       if (req.method === "DELETE") {
         const sid = req.headers["mcp-session-id"];
@@ -692,7 +781,7 @@ export class NodeHub implements DeviceBridge {
 
     // Temporary Binary Blob Relay (streaming temp-file backed, 10-min TTL, max 64 MB)
     if (path === "/blob" && (req.method === "PUT" || req.method === "POST")) {
-      if (!this.isAuthorizedForBlob(req, url)) {
+      if (!(await this.isAuthorizedForBlob(req, url))) {
         this.sendJson(res, 401, { error: "Unauthorized: Bearer token or ?token= required" }, { "WWW-Authenticate": "Bearer" });
         req.resume();
         return;
@@ -814,7 +903,7 @@ export class NodeHub implements DeviceBridge {
       }
 
       if (req.method === "DELETE") {
-        if (!this.isAuthorizedForBlob(req, url)) {
+        if (!(await this.isAuthorizedForBlob(req, url))) {
           this.sendJson(res, 401, { error: "Unauthorized: Bearer token or ?token= required" }, { "WWW-Authenticate": "Bearer" });
           return;
         }
