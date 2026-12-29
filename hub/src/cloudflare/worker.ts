@@ -411,7 +411,7 @@ export class HubDurableObject implements DeviceBridge {
         (typeof body.device_name === "string" ? body.device_name.trim() : "") ||
         record.deviceName ||
         "phone";
-      const token = this.env.DEVICE_ENROLL_TOKEN || this.env.HUB_AUTH_TOKEN;
+      const token = this.env.HUB_AUTH_TOKEN || this.env.DEVICE_ENROLL_TOKEN || "";
       const wsUrl = `wss://${url.host}/agent/ws`;
       return Response.json({
         ok: true,
@@ -663,7 +663,7 @@ export class HubDurableObject implements DeviceBridge {
       const body = (await request.json().catch(() => ({}))) as { name?: string };
       const name = (body.name || "phone").trim();
       const wsUrl = `wss://${url.host}/agent/ws`;
-      const token = this.env.DEVICE_ENROLL_TOKEN || this.env.HUB_AUTH_TOKEN;
+      const token = this.env.HUB_AUTH_TOKEN || this.env.DEVICE_ENROLL_TOKEN || "";
       return Response.json({ deviceName: name, hubWsUrl: wsUrl, pairingUri: buildPairingUri(wsUrl, token, name) });
     }
 
@@ -738,9 +738,11 @@ export class HubDurableObject implements DeviceBridge {
       return;
     }
 
-    const expectedToken = this.env.DEVICE_ENROLL_TOKEN || this.env.HUB_AUTH_TOKEN;
+    const validEnrollTokens = [this.env.HUB_AUTH_TOKEN, this.env.DEVICE_ENROLL_TOKEN]
+      .map((t) => (t || "").trim())
+      .filter(Boolean);
     if (msg.type === "register") {
-      if (msg.token !== expectedToken) {
+      if (!validEnrollTokens.includes((msg.token || "").trim())) {
         ws.send(JSON.stringify({ type: "error", code: "UNAUTHORIZED", message: "Invalid token" }));
         ws.close(4003, "Unauthorized");
         return;
