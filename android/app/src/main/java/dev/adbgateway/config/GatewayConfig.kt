@@ -38,7 +38,14 @@ data class GatewayConfig(
 
     fun isRemoteMode(): Boolean = activeChannel == CHANNEL_REMOTE
 
-    fun effectiveRemoteToken(): String = hubAuthToken.trim().ifBlank { deviceToken.trim() }
+    fun effectiveRemoteToken(): String {
+        val explicit = hubAuthToken.trim()
+        if (explicit.isNotBlank() && !explicit.startsWith(LEGACY_DEVICE_TOKEN_PREFIX)) return explicit
+        val fallback = deviceToken.trim()
+        // Never emit a legacy per-device WS enroll token (gd_dev_*) as a Hub MCP/REST client token;
+        // Hub /mcp and /api/v1 only accept HUB_AUTH_TOKEN or an OAuth 2.1 access token.
+        return if (fallback.startsWith(LEGACY_DEVICE_TOKEN_PREFIX)) "" else fallback
+    }
 
     fun isRemoteConfigured(): Boolean =
         (hubWsUrl.startsWith("ws://") || hubWsUrl.startsWith("wss://")) &&
@@ -72,6 +79,7 @@ data class GatewayConfig(
     companion object {
         const val CHANNEL_LAN = "lan"
         const val CHANNEL_REMOTE = "remote"
+        const val LEGACY_DEVICE_TOKEN_PREFIX = "gd_dev_"
     }
 }
 

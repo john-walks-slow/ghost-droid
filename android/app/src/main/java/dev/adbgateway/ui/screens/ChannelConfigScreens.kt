@@ -235,11 +235,16 @@ fun RemoteConfigScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    val isLegacyDeviceToken = deviceToken.trim().startsWith(GatewayConfig.LEGACY_DEVICE_TOKEN_PREFIX)
                     OutlinedTextField(
                         value = deviceToken,
                         onValueChange = { deviceToken = it },
                         label = { Text("访问密钥 (HUB_AUTH_TOKEN)") },
                         placeholder = { Text("填写部署 Hub 时设置的密钥") },
+                        supportingText = if (isLegacyDeviceToken) {
+                            { Text("检测到旧版设备密钥 (gd_dev_*)，请替换为 HUB_AUTH_TOKEN 以用于 MCP / API 接入") }
+                        } else null,
+                        isError = isLegacyDeviceToken,
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
