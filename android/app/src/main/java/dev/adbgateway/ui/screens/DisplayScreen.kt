@@ -9,10 +9,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,7 +23,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Delete
@@ -46,6 +47,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -207,9 +209,8 @@ fun DisplayScreen(snackbarHostState: SnackbarHostState) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(pad)
-                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             // Virtual Display selector chips
             if (displays.isNotEmpty()) {
@@ -363,58 +364,83 @@ fun DisplayScreen(snackbarHostState: SnackbarHostState) {
                 }
 
                 Surface(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
                     shape = RoundedCornerShape(24.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow
                 ) {
-                    Box(
+                    BoxWithConstraints(
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .fillMaxSize()
                             .padding(12.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier
+                        val containerRatio = if (maxHeight > 0.dp) maxWidth / maxHeight else ratio
+                        val previewModifier = if (containerRatio > ratio) {
+                            Modifier
+                                .fillMaxHeight()
+                                .aspectRatio(ratio, matchHeightConstraintsFirst = true)
+                        } else {
+                            Modifier
                                 .fillMaxWidth()
-                                .aspectRatio(ratio)
+                                .aspectRatio(ratio, matchHeightConstraintsFirst = false)
+                        }
+                        Box(
+                            modifier = previewModifier
                                 .clip(RoundedCornerShape(16.dp))
                                 .background(Color.Black)
                         ) {
-                            AndroidView(
-                                modifier = Modifier.fillMaxSize(),
-                                factory = { context ->
-                                    SurfaceView(context).apply {
-                                        var currentDownTime = 0L
-                                        holder.addCallback(object : SurfaceHolder.Callback {
-                                            override fun surfaceCreated(holder: SurfaceHolder) {
-                                                val vd = latestDisplay
-                                                app.shizukuManager.attachPreviewSurface(
-                                                    vd.displayId,
-                                                    holder.surface,
-                                                    vd.width,
-                                                    vd.height
-                                                )
-                                            }
+                            key(activeDisplay.displayId, activeDisplay.width, activeDisplay.height) {
+                                AndroidView(
+                                    modifier = Modifier.fillMaxSize(),
+                                    update = { surfaceView ->
+                                        surfaceView.holder.setFixedSize(
+                                            activeDisplay.width.coerceAtLeast(1),
+                                            activeDisplay.height.coerceAtLeast(1)
+                                        )
+                                    },
+                                    factory = { context ->
+                                        SurfaceView(context).apply {
+                                            var currentDownTime = 0L
+                                            holder.setFixedSize(
+                                                activeDisplay.width.coerceAtLeast(1),
+                                                activeDisplay.height.coerceAtLeast(1)
+                                            )
+                                            holder.addCallback(object : SurfaceHolder.Callback {
+                                                override fun surfaceCreated(holder: SurfaceHolder) {
+                                                    val vd = latestDisplay
+                                                    holder.setFixedSize(
+                                                        vd.width.coerceAtLeast(1),
+                                                        vd.height.coerceAtLeast(1)
+                                                    )
+                                                    app.shizukuManager.attachPreviewSurface(
+                                                        vd.displayId,
+                                                        holder.surface,
+                                                        vd.width,
+                                                        vd.height
+                                                    )
+                                                }
 
-                                            override fun surfaceChanged(
-                                                holder: SurfaceHolder,
-                                                format: Int,
-                                                width: Int,
-                                                height: Int
-                                            ) {
-                                                val vd = latestDisplay
-                                                app.shizukuManager.attachPreviewSurface(
-                                                    vd.displayId,
-                                                    holder.surface,
-                                                    vd.width,
-                                                    vd.height
-                                                )
-                                            }
+                                                override fun surfaceChanged(
+                                                    holder: SurfaceHolder,
+                                                    format: Int,
+                                                    width: Int,
+                                                    height: Int
+                                                ) {
+                                                    val vd = latestDisplay
+                                                    app.shizukuManager.attachPreviewSurface(
+                                                        vd.displayId,
+                                                        holder.surface,
+                                                        vd.width,
+                                                        vd.height
+                                                    )
+                                                }
 
-                                            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                                app.shizukuManager.detachPreviewSurface(latestDisplay.displayId)
-                                            }
-                                        })
+                                                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                                    app.shizukuManager.detachPreviewSurface(latestDisplay.displayId)
+                                                }
+                                            })
                                         setOnTouchListener { view, event ->
                                             if (!latestTakeover) return@setOnTouchListener false
                                             val vd = latestDisplay
@@ -463,15 +489,14 @@ fun DisplayScreen(snackbarHostState: SnackbarHostState) {
                                                 else -> false
                                             }
                                         }
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
                     }
                 }
             }
-
-            Spacer(Modifier.height(12.dp))
         }
     }
 }
