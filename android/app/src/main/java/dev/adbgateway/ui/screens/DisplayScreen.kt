@@ -137,11 +137,8 @@ fun DisplayScreen(
 
     val activeDisplay = displays.firstOrNull { it.displayId == selectedDisplayId } ?: displays.firstOrNull()
 
-    // Automatically enter fullscreen when Human Takeover turns on so the user gets max canvas
-    LaunchedEffect(humanTakeover, activeDisplay?.displayId) {
-        if (humanTakeover && activeDisplay != null) {
-            isFullscreen = true
-        } else if (activeDisplay == null) {
+    LaunchedEffect(activeDisplay?.displayId) {
+        if (activeDisplay == null) {
             isFullscreen = false
         }
     }
@@ -191,30 +188,47 @@ fun DisplayScreen(
     fun createNewDisplay() {
         scope.launch {
             loading = true
-            app.shizukuManager.ensureDefaultVirtualDisplay()
+            snackbarHostState.currentSnackbarData?.dismiss()
+            val progressJob = launch { snackbarHostState.showSnackbar("正在创建虚拟屏…") }
+            val result = app.shizukuManager.ensureDefaultVirtualDisplay()
+            progressJob.cancel()
+            snackbarHostState.currentSnackbarData?.dismiss()
+            result
                 .onSuccess { created ->
-                    snackbarHostState.showSnackbar("已创建/就绪虚拟屏 #${created.displayId}")
-                    refreshDisplays()
+                    val list = runCatching { app.shizukuManager.listVirtualDisplaysParsed() }.getOrDefault(emptyList())
+                    displays = list
                     selectedDisplayId = created.displayId
+                    loading = false
+                    snackbarHostState.showSnackbar("虚拟屏 #${created.displayId} 已就绪")
                 }
                 .onFailure { err ->
-                    snackbarHostState.showSnackbar("创建失败: ${err.message}")
                     loading = false
+                    snackbarHostState.showSnackbar("创建失败: ${err.message}")
                 }
         }
     }
 
     fun destroyActiveDisplay(idToDestroy: Int) {
         scope.launch {
+            loading = true
             isFullscreen = false
+            snackbarHostState.currentSnackbarData?.dismiss()
+            val progressJob = launch { snackbarHostState.showSnackbar("正在销毁虚拟屏 #$idToDestroy…") }
             app.shizukuManager.setHumanTakeover(false)
             app.shizukuManager.detachPreviewSurface(idToDestroy)
             app.virtualDisplayPipManager.dismissIfShowing(idToDestroy)
             val ok = app.shizukuManager.destroyVirtualDisplay(idToDestroy)
+            val list = runCatching { app.shizukuManager.listVirtualDisplaysParsed() }.getOrDefault(emptyList())
+            displays = list
+            if (selectedDisplayId == null || list.none { it.displayId == selectedDisplayId }) {
+                selectedDisplayId = list.firstOrNull()?.displayId
+            }
+            loading = false
+            progressJob.cancel()
+            snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(
                 if (ok) "已销毁虚拟屏 #$idToDestroy" else "销毁虚拟屏失败"
             )
-            refreshDisplays()
         }
     }
 
@@ -253,17 +267,8 @@ fun DisplayScreen(
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (humanTakeover) MaterialTheme.colorScheme.primary else Color(0xFF38BDF8)
-                                )
-                        )
                         Text(
                             text = "#${activeDisplay.displayId} · ${if (humanTakeover) "接管中（点此归还 AI）" else "查看中（点此接管）"}",
                             style = MaterialTheme.typography.labelMedium,
@@ -459,9 +464,7 @@ fun DisplayScreen(
                     ) {
                         FilledTonalButton(
                             onClick = {
-                                val next = !humanTakeover
-                                app.shizukuManager.setHumanTakeover(next)
-                                if (next) isFullscreen = true
+                                app.shizukuManager.setHumanTakeover(!humanTakeover)
                             }
                         ) {
                             Text(if (humanTakeover) "归还给 AI" else "接管操作")

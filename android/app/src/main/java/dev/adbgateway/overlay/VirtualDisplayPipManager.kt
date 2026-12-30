@@ -384,8 +384,8 @@ class VirtualDisplayPipManager(
         val bubble = FrameLayout(appContext).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(pal.surface)
-                setStroke(dp(1.5f).roundToInt().coerceAtLeast(1), pal.primary)
+                setColor(pal.primaryContainer)
+                setStroke(dp(1f).roundToInt().coerceAtLeast(1), pal.outline)
             }
             elevation = dp(10f)
             alpha = 0f
@@ -393,28 +393,12 @@ class VirtualDisplayPipManager(
             scaleY = 0.7f
         }
 
-        val inner = LinearLayout(appContext).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-        }
-        val dot = View(appContext).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(pal.primary)
-            }
-        }
-        inner.addView(dot, LinearLayout.LayoutParams(dp(8f).roundToInt(), dp(8f).roundToInt()).apply {
-            bottomMargin = dp(2f).roundToInt()
-        })
-        val idLabel = TextView(appContext).apply {
-            text = "#${info.displayId}"
-            setTextColor(pal.onSurface)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            paint.isFakeBoldText = true
-            gravity = Gravity.CENTER
-        }
-        inner.addView(idLabel)
-        bubble.addView(inner, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        val iconView = DisplayBubbleIconView(appContext, pal.onPrimaryContainer)
+        val iconSize = dp(24f).roundToInt()
+        bubble.addView(
+            iconView,
+            FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER)
+        )
 
         val defaultY = safeTop + dp(110f).roundToInt()
         val dockedX = if (dockedOnLeft) -tuckPx else (dm.widthPixels - size + tuckPx)
@@ -600,15 +584,7 @@ class VirtualDisplayPipManager(
             setPadding(dp(6f).roundToInt(), 0, dp(2f).roundToInt(), dp(6f).roundToInt())
         }
 
-        val dot = View(appContext).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(pal.primary)
-            }
-        }
-        header.addView(dot, LinearLayout.LayoutParams(dp(7f).roundToInt(), dp(7f).roundToInt()).apply {
-            marginEnd = dp(6f).roundToInt()
-        })
+
 
         val title = TextView(appContext).apply {
             text = "${info.name.ifBlank { "VD" }} #${info.displayId}"
@@ -891,6 +867,33 @@ class VirtualDisplayPipManager(
 
     private fun dp(value: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, appContext.resources.displayMetrics)
+
+    /**
+     * Clean Material 3 virtual-display monitor stroke icon for the collapsed circular bubble.
+     */
+    private class DisplayBubbleIconView(context: Context, color: Int) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 1.9f, resources.displayMetrics)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val padX = w * 0.12f
+            val top = h * 0.16f
+            val bottom = h * 0.70f
+            val r = w * 0.12f
+            canvas.drawRoundRect(padX, top, w - padX, bottom, r, r, paint)
+            // Monitor stand stem + base
+            canvas.drawLine(w * 0.50f, bottom, w * 0.50f, h * 0.84f, paint)
+            canvas.drawLine(w * 0.32f, h * 0.84f, w * 0.68f, h * 0.84f, paint)
+        }
+    }
 
     /**
      * Crisp vector minimize dash icon inside the header circular button.
