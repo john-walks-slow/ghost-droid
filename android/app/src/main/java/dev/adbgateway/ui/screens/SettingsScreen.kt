@@ -270,6 +270,32 @@ fun SettingsScreen(
                         )
                     }
                 )
+                GhostGroupDivider()
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = { Text("虚拟屏操作时显示画中画浮窗") },
+                    supportingContent = { Text("AI 操作虚拟屏时自动弹出小窗预览，点击即可进入接管") },
+                    trailingContent = {
+                        Switch(
+                            checked = cfg.virtualDisplayPipEnabled,
+                            onCheckedChange = { want ->
+                                app.configStore.save(cfg.copy(virtualDisplayPipEnabled = want))
+                                if (!want) {
+                                    app.virtualDisplayPipManager.dismiss(detachSurface = true)
+                                } else if (!app.overlayManager.hasOverlayPermission()) {
+                                    runCatching {
+                                        ctx.startActivity(
+                                            Intent(
+                                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                Uri.parse("package:${ctx.packageName}")
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        )
+                    }
+                )
             }
 
             SettingsSectionHeader("日志与关于")

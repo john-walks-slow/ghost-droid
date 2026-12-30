@@ -38,7 +38,8 @@ import kotlin.math.roundToInt
  */
 class AiControlOverlayManager(
     private val context: Context,
-    private val configStore: GatewayConfigStore
+    private val configStore: GatewayConfigStore,
+    private val onVirtualDisplayAction: ((Int) -> Unit)? = null
 ) {
     private val appContext = context.applicationContext ?: context
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -85,6 +86,9 @@ class AiControlOverlayManager(
         showFeedback: Boolean = true,
         capability: CapabilityId? = null
     ) {
+        if (displayId > 0) {
+            onVirtualDisplayAction?.invoke(displayId)
+        }
         val cfg = configStore.config.value
         val canDraw = hasOverlayPermission()
         val wantHalo = cfg.overlayHaloEnabled && displayId == 0 && canDraw

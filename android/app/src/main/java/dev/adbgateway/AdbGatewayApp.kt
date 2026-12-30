@@ -8,6 +8,7 @@ import dev.adbgateway.http.GhostHttpEngine
 import dev.adbgateway.lan.LanMcpServer
 import dev.adbgateway.log.AuditLogStore
 import dev.adbgateway.overlay.AiControlOverlayManager
+import dev.adbgateway.overlay.VirtualDisplayPipManager
 import dev.adbgateway.rpc.DeviceRpcDispatcher
 import dev.adbgateway.shizuku.ShizukuManager
 import dev.adbgateway.ws.PairingClient
@@ -25,7 +26,14 @@ class AdbGatewayApp : Application() {
     val shizukuManager: ShizukuManager by lazy { ShizukuManager(this) }
     val deviceRegistry: DeviceRegistry by lazy { DeviceRegistry(shizukuManager) }
     val capabilitiesProvider: CapabilitiesProvider by lazy { CapabilitiesProvider(this, shizukuManager) }
-    val overlayManager: AiControlOverlayManager by lazy { AiControlOverlayManager(this, configStore) }
+    val virtualDisplayPipManager: VirtualDisplayPipManager by lazy {
+        VirtualDisplayPipManager(this, configStore, shizukuManager)
+    }
+    val overlayManager: AiControlOverlayManager by lazy {
+        AiControlOverlayManager(this, configStore) { displayId ->
+            virtualDisplayPipManager.notifyVirtualDisplayActivity(displayId)
+        }
+    }
     val rpcDispatcher: DeviceRpcDispatcher by lazy {
         DeviceRpcDispatcher(
             registry = deviceRegistry,

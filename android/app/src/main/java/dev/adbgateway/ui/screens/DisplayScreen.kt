@@ -74,7 +74,11 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("ClickableViewAccessibility")
 @Composable
-fun DisplayScreen(snackbarHostState: SnackbarHostState) {
+fun DisplayScreen(
+    snackbarHostState: SnackbarHostState,
+    requestedDisplayId: Int? = null,
+    onConsumeRequestedDisplay: () -> Unit = {}
+) {
     val app = AdbGatewayApp.instance
     val scope = rememberCoroutineScope()
 
@@ -104,6 +108,13 @@ fun DisplayScreen(snackbarHostState: SnackbarHostState) {
 
     LaunchedEffect(shizukuState) {
         refreshDisplays()
+    }
+
+    LaunchedEffect(requestedDisplayId) {
+        val reqId = requestedDisplayId ?: return@LaunchedEffect
+        selectedDisplayId = reqId
+        refreshDisplays()
+        onConsumeRequestedDisplay()
     }
 
     val activeDisplay = displays.firstOrNull { it.displayId == selectedDisplayId } ?: displays.firstOrNull()
@@ -358,7 +369,9 @@ fun DisplayScreen(snackbarHostState: SnackbarHostState) {
                 val latestTakeover by rememberUpdatedState(humanTakeover)
 
                 DisposableEffect(activeDisplay.displayId) {
+                    app.virtualDisplayPipManager.setFullscreenPreviewDisplayId(activeDisplay.displayId)
                     onDispose {
+                        app.virtualDisplayPipManager.setFullscreenPreviewDisplayId(null)
                         app.shizukuManager.detachPreviewSurface(activeDisplay.displayId)
                     }
                 }

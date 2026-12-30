@@ -160,6 +160,8 @@ class DeviceRpcDispatcher(
                 auditLog.add("ACI", "observe d=$displayId")
                 if (displayId == 0) {
                     overlayManager.notifyAiAction(displayId = 0, summary = "观察屏幕", showFeedback = false, capability = CapabilityId.SCREEN_CONTROL)
+                } else if (displayId > 0) {
+                    overlayManager.notifyAiAction(displayId = displayId, summary = "观察虚拟屏", showFeedback = false, capability = CapabilityId.SCREEN_CONTROL)
                 }
                 val res = aci.observe(
                     deviceId = "local",
@@ -721,6 +723,7 @@ class DeviceRpcDispatcher(
             }
             "destroy" -> {
                 val dId = params["displayId"]?.jsonPrimitive?.intOrNull ?: error("Missing displayId")
+                runCatching { dev.adbgateway.AdbGatewayApp.instance.virtualDisplayPipManager.dismissIfShowing(dId) }
                 val ok = registry.destroyVirtualDisplay("local", dId)
                 auditLog.add("VD", "destroy #$dId -> $ok")
                 buildJsonObject { put("ok", ok); put("displayId", dId) }

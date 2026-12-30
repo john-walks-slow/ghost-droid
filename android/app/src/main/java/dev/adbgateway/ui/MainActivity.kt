@@ -30,6 +30,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -53,6 +54,9 @@ import dev.adbgateway.ui.screens.SettingsScreen
 import dev.adbgateway.ui.theme.DisplayTabIcon
 import dev.adbgateway.ui.theme.GhostMotion
 import dev.adbgateway.ui.theme.GhostTheme
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 private enum class ActiveSubPage {
     NONE,
@@ -63,6 +67,12 @@ private enum class ActiveSubPage {
     CAPABILITIES,
     APP_FUNCTIONS
 }
+
+data class DisplayNavRequest(
+    val displayId: Int,
+    val autoTakeover: Boolean,
+    val nonce: Long = System.nanoTime()
+)
 
 class MainActivity : ComponentActivity() {
     private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -76,6 +86,7 @@ class MainActivity : ComponentActivity() {
         }
 
         handlePairingDeepLink(intent)
+        handleDisplayNavIntent(intent)
 
         setContent {
             GhostTheme {
@@ -88,6 +99,32 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handlePairingDeepLink(intent)
+        handleDisplayNavIntent(intent)
+    }
+
+    private fun handleDisplayNavIntent(intent: Intent?) {
+        val openTab = intent?.getIntExtra(EXTRA_OPEN_TAB, -1) ?: -1
+        if (openTab == 1) {
+            val dId = intent?.getIntExtra(EXTRA_VIRTUAL_DISPLAY_ID, -1) ?: -1
+            val autoTakeover = intent?.getBooleanExtra(EXTRA_AUTO_TAKEOVER, false) ?: false
+            if (autoTakeover) {
+                AdbGatewayApp.instance.shizukuManager.setHumanTakeover(true)
+            }
+            _pendingDisplayNav.value = DisplayNavRequest(displayId = dId, autoTakeover = autoTakeover)
+        }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_TAB = "extra_open_tab"
+        const val EXTRA_VIRTUAL_DISPLAY_ID = "extra_virtual_display_id"
+        const val EXTRA_AUTO_TAKEOVER = "extra_auto_takeover"
+
+        private val _pendingDisplayNav = MutableStateFlow<DisplayNavRequest?>(null)
+        val pendingDisplayNav: StateFlow<DisplayNavRequest?> = _pendingDisplayNav.asStateFlow()
+
+        fun consumePendingDisplayNav() {
+            _pendingDisplayNav.value = null
+        }
     }
 
     private fun handlePairingDeepLink(intent: Intent?) {
@@ -112,6 +149,18 @@ private fun GhostDroidRoot() {
     var activeSubPage by remember { mutableStateOf(ActiveSubPage.NONE) }
     var connectInitialTab by remember { mutableIntStateOf(0) }
     var capabilitiesInitialTab by remember { mutableIntStateOf(0) }
+    var requestedDisplayId by remember { mutableStateOf<Int?>(null) }
+    val pendingNav by MainActivity.pendingDisplayNav.collectAsState()
+
+    LaunchedEffect(pendingNav) {
+        val nav = pendingNav ?: return@LaunchedEffect
+        activeSubPage = ActiveSubPage.NONE
+        selectedTab = 1
+        if (nav.displayId > 0) {
+            requestedDisplayId = nav.displayId
+        }
+        MainActivity.consumePendingDisplayNav()
+    }
 
     val showOnboarding = forceOnboarding || !cfg.onboardingCompleted
 
@@ -264,7 +313,11 @@ private fun GhostDroidRoot() {
                                                     }
                                                 )
 
-                                                1 -> DisplayScreen(snackbarHostState = snackbarHostState)
+                                                1 -> DisplayScreen(
+                                                    snackbarHostState = snackbarHostState,
+                                                    requestedDisplayId = requestedDisplayId,
+                                                    onConsumeRequestedDisplay = { requestedDisplayId = null }
+                                                )
 
                                                 else -> SettingsScreen(
                                                     snackbarHostState = snackbarHostState,

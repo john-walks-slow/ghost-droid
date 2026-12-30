@@ -281,6 +281,18 @@ class VirtualDisplayController(private val context: Context?) {
     fun captureToFile(displayId: Int, outPath: String): CaptureResult {
         val entry = active[displayId]
             ?: return CaptureResult(ok = false, error = "Virtual display $displayId not found")
+        if (entry.isPreviewAttached) {
+            val outFile = File(outPath)
+            outFile.parentFile?.mkdirs()
+            val scOk = runCatching {
+                val proc = ProcessBuilder("sh", "-c", "screencap -d $displayId -p '${outFile.absolutePath}'").start()
+                proc.waitFor() == 0 && outFile.exists() && outFile.length() > 0L
+            }.getOrDefault(false)
+            if (scOk) {
+                runCatching { entry.lastPngBytes = outFile.readBytes() }
+                return CaptureResult(ok = true, path = outFile.absolutePath, secureSurface = false)
+            }
+        }
         var image = entry.imageReader.acquireLatestImage()
         if (image == null) {
             runCatching { Thread.sleep(80L) }

@@ -32,6 +32,7 @@ data class GatewayConfig(
     val defaultHubHttpUrl: String = "https://adb-gw.elsewhere.dpdns.org",
     val overlayHaloEnabled: Boolean = true,
     val actionFeedbackEnabled: Boolean = true,
+    val virtualDisplayPipEnabled: Boolean = true,
     val allowedFileRoots: List<String> = listOf("/sdcard/Download", "/sdcard/Pictures", "/sdcard/Documents")
 ) {
     fun isLanMode(): Boolean = activeChannel != CHANNEL_REMOTE
