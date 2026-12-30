@@ -50,8 +50,25 @@ data class ObserveResponse(
 )
 
 @Serializable
+data class UiDiff(
+    val foregroundChanged: Boolean = false,
+    val addedCount: Int = 0,
+    val removedCount: Int = 0,
+    val added: List<UiNode> = emptyList()
+)
+
+@Serializable
+data class BatchStepResult(
+    val index: Int,
+    val type: String,
+    val ok: Boolean,
+    val errorCode: String? = null,
+    val message: String = ""
+)
+
+@Serializable
 data class ActRequest(
-    val type: String, // tap, tap_id, long_press, swipe, text, type_into, keyevent, open_app, open_uri, wait_for_element, scroll_to_text
+    val type: String, // tap, tap_id, long_press, swipe, text, type_into, keyevent, open_app, open_uri, wait_for_element, scroll_to_text, sleep, batch
     val displayId: Int = 0,
     val snapshotId: String? = null,
     val elementId: Int? = null,
@@ -75,7 +92,15 @@ data class ActRequest(
     val maxSwipes: Int = 5,
     val timeoutMs: Long = 8_000L,
     val settleMs: Long = 350L,
-    val confirmed: Boolean = false
+    val confirmed: Boolean = false,
+    // Best-practice action-with-observation: none | tree | full | auto
+    val returnObservation: String = "auto",
+    val annotateSom: Boolean = true,
+    val quality: Int = 70,
+    val maxWidth: Int = 720,
+    val format: String = "webp",
+    // Action chunking (when type == "batch")
+    val steps: List<ActRequest>? = null
 )
 
 @Serializable
@@ -87,7 +112,18 @@ data class ActResponse(
     val stuckWarning: Boolean = false,
     val takeoverRequired: Boolean = false,
     val errorCode: String? = null,
-    val message: String = ""
+    val message: String = "",
+    // Attached post-action observation (populated per returnObservation mode)
+    val snapshotId: String? = null,
+    val screenSize: List<Int>? = null,
+    val foregroundActivity: String? = null,
+    val keyboardOpen: Boolean? = null,
+    val secureSurface: Boolean? = null,
+    val uiDiff: UiDiff? = null,
+    val nodes: List<UiNode>? = null,
+    val screenshotBase64: String? = null,
+    val screenshotMime: String? = null,
+    val stepResults: List<BatchStepResult>? = null
 )
 
 private data class CachedSnapshot(
@@ -96,6 +132,7 @@ private data class CachedSnapshot(
     val displayId: Int,
     val screenW: Int,
     val screenH: Int,
+    val foregroundPackage: String = "",
     val nodesById: Map<Int, UiNode>
 )
 
@@ -186,6 +223,7 @@ class AciEngine(private val registry: DeviceRegistry) {
             displayId = displayId,
             screenW = screenW,
             screenH = screenH,
+            foregroundPackage = fgPkg,
             nodesById = nodes.associateBy { it.id }
         )
 
@@ -262,8 +300,52 @@ class AciEngine(private val registry: DeviceRegistry) {
             ""
         }
 
+        // Action chunking: execute deterministic steps in one round-trip, observing only once at the end
+        if (req.type == "batch") {
+            val stepList = req.steps.orEmpty()
+            if (stepList.isEmpty()) {
+                return ActResponse(ok = false, errorCode = "EMPTY_BATCH", message = "batch requires non-empty steps array")
+            }
+            if (stepList.size > 12) {
+                return ActResponse(ok = false, errorCode = "BATCH_TOO_LARGE", message = "batch supports at most 12 steps")
+            }
+            val results = mutableListOf<BatchStepResult>()
+            for ((idx, rawStep) in stepList.withIndex()) {
+                val isLast = idx == stepList.lastIndex
+                val stepReq = rawStep.copy(
+                    displayId = if (rawStep.displayId != 0) rawStep.displayId else displayId,
+                    confirmed = rawStep.confirmed || req.confirmed,
+                    returnObservation = if (isLast) req.returnObservation else "none",
+                    settleMs = if (isLast) req.settleMs else rawStep.settleMs.coerceAtMost(250L)
+                )
+                val res = act(deviceId, stepReq, policy)
+                results.add(
+                    BatchStepResult(
+                        index = idx,
+                        type = stepReq.type,
+                        ok = res.ok,
+                        errorCode = res.errorCode,
+                        message = res.message
+                    )
+                )
+                if (!res.ok) {
+                    return res.copy(
+                        message = "Batch stopped at step $idx (${stepReq.type}): ${res.message}",
+                        stepResults = results
+                    )
+                }
+                if (isLast) {
+                    return res.copy(
+                        message = "Completed ${results.size} batched steps",
+                        stepResults = results
+                    )
+                }
+            }
+        }
+
         val (screenW, screenH) = getDisplaySize(deviceId, displayId)
         val prevHash = lastHashByDevice[devKey] ?: ""
+        val prevSnapshot = snapshots[devKey]
 
         fun resolveCoord(v: Int, maxDim: Int): Int =
             if (req.coordSpace == "normalized_1000") (v.coerceIn(0, 1000) * maxDim) / 1000 else v
@@ -421,6 +503,9 @@ class AciEngine(private val registry: DeviceRegistry) {
                 }
                 return ActResponse(ok = false, errorCode = "NOT_FOUND_AFTER_SCROLL", message = "'$q' not found after $maxSwipes swipes")
             }
+            "sleep" -> {
+                delay(req.durationMs.toLong().coerceIn(50L, 5_000L))
+            }
             else -> return ActResponse(ok = false, errorCode = "UNSUPPORTED_ACTION", message = "Unsupported action type: ${req.type}")
         }
 
@@ -469,13 +554,79 @@ class AciEngine(private val registry: DeviceRegistry) {
         sameHashStreak[devKey] = streak
         if (newHash.isNotEmpty()) lastHashByDevice[devKey] = newHash
 
+        val obsMode = req.returnObservation.lowercase().trim()
+        val stuck = streak >= 3
+        val baseMsg = if (stuck) "Screen unchanged for $streak consecutive actions; inspect or change strategy." else "ok"
+        if (obsMode == "none" || afterObs == null) {
+            return ActResponse(
+                ok = true,
+                screenChanged = changed,
+                screenHash = newHash,
+                foregroundPackage = afterObs?.foregroundPackage ?: fgBefore,
+                stuckWarning = stuck,
+                message = baseMsg
+            )
+        }
+
+        val uiDiff = prevSnapshot?.let { prev ->
+            fun nodeSig(n: UiNode): String = "${n.text}|${n.desc}|${n.resId}|${n.center.getOrNull(0) ?: 0},${n.center.getOrNull(1) ?: 0}"
+            val prevSigs = prev.nodesById.values.mapTo(mutableSetOf()) { nodeSig(it) }
+            val currSigs = afterObs!!.nodes.mapTo(mutableSetOf()) { nodeSig(it) }
+            val addedNodes = afterObs!!.nodes.filter { nodeSig(it) !in prevSigs }
+            val removedCount = prevSigs.count { it !in currSigs }
+            UiDiff(
+                foregroundChanged = prev.foregroundPackage.isNotBlank() && prev.foregroundPackage != afterObs!!.foregroundPackage,
+                addedCount = addedNodes.size,
+                removedCount = removedCount,
+                added = addedNodes.take(20)
+            )
+        }
+
+        val needShot = when (obsMode) {
+            "full" -> true
+            "auto" -> stuck || afterObs!!.nodes.size <= 3
+            else -> false
+        }
+
+        var shotB64: String? = null
+        var shotMime: String? = null
+        var shotSecure: Boolean? = null
+        if (needShot) {
+            val shotObs = runCatching {
+                observe(
+                    deviceId = deviceId,
+                    displayId = displayId,
+                    includeScreenshot = true,
+                    annotateSom = req.annotateSom,
+                    quality = req.quality,
+                    maxWidth = req.maxWidth,
+                    format = req.format
+                )
+            }.getOrNull()
+            if (shotObs != null) {
+                afterObs = shotObs
+                shotB64 = shotObs.screenshotBase64
+                shotMime = shotObs.screenshotMime
+                shotSecure = shotObs.secureSurface
+            }
+        }
+
         return ActResponse(
             ok = true,
             screenChanged = changed,
             screenHash = newHash,
-            foregroundPackage = afterObs?.foregroundPackage ?: fgBefore,
-            stuckWarning = streak >= 3,
-            message = if (streak >= 3) "Screen unchanged for $streak consecutive actions" else "ok"
+            foregroundPackage = afterObs!!.foregroundPackage.ifBlank { fgBefore },
+            stuckWarning = stuck,
+            message = baseMsg,
+            snapshotId = afterObs!!.snapshotId,
+            screenSize = afterObs!!.screenSize,
+            foregroundActivity = afterObs!!.foregroundActivity,
+            keyboardOpen = afterObs!!.keyboardOpen,
+            secureSurface = shotSecure ?: afterObs!!.secureSurface,
+            uiDiff = uiDiff,
+            nodes = afterObs!!.nodes,
+            screenshotBase64 = shotB64,
+            screenshotMime = shotMime
         )
     }
 

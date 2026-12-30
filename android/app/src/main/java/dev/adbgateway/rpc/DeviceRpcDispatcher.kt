@@ -219,7 +219,8 @@ class DeviceRpcDispatcher(
                     clearFirst = params["clearFirst"]?.jsonPrimitive?.booleanOrNull ?: false,
                     submit = params["submit"]?.jsonPrimitive?.booleanOrNull ?: false,
                     settleMs = params["settleMs"]?.jsonPrimitive?.longOrNull ?: 400L,
-                    confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
+                    confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    returnObservation = params["returnObservation"]?.jsonPrimitive?.contentOrNull ?: "auto"
                 )
                 auditLog.add("ACI", "type d=$displayId (${text.length} chars)")
                 overlayManager.notifyAiAction(displayId = displayId, summary = "输入文本 (${text.length}字)", capability = CapabilityId.SCREEN_CONTROL)
@@ -240,7 +241,8 @@ class DeviceRpcDispatcher(
                     displayId = displayId,
                     keycode = keycode,
                     settleMs = params["settleMs"]?.jsonPrimitive?.longOrNull ?: 300L,
-                    confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
+                    confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    returnObservation = params["returnObservation"]?.jsonPrimitive?.contentOrNull ?: "auto"
                 )
                 auditLog.add("ACI", "key $keycode d=$displayId")
                 overlayManager.notifyAiAction(displayId = displayId, summary = "按键 $keycode", capability = CapabilityId.SCREEN_CONTROL)
@@ -263,7 +265,8 @@ class DeviceRpcDispatcher(
                         displayId = displayId,
                         uri = uri,
                         settleMs = params["settleMs"]?.jsonPrimitive?.longOrNull ?: 500L,
-                        confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
+                        confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false,
+                        returnObservation = params["returnObservation"]?.jsonPrimitive?.contentOrNull ?: "auto"
                     )
                 } else {
                     ActRequest(
@@ -272,7 +275,8 @@ class DeviceRpcDispatcher(
                         packageName = pkg ?: error("Missing packageName or uri"),
                         activity = activity,
                         settleMs = params["settleMs"]?.jsonPrimitive?.longOrNull ?: 600L,
-                        confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
+                        confirmed = params["confirmed"]?.jsonPrimitive?.booleanOrNull ?: false,
+                        returnObservation = params["returnObservation"]?.jsonPrimitive?.contentOrNull ?: "auto"
                     )
                 }
                 auditLog.add("ACI", "launch ${uri ?: pkg} d=$displayId")
@@ -876,7 +880,7 @@ class DeviceRpcDispatcher(
                 putJsonObject("format") { put("type", "string") }
                 putJsonObject("ifNoneMatch") { put("type", "string") }
             },
-            toolDef("act", "Perform a UI action (tap, tap_id, long_press, swipe, text, type_into, keyevent, open_app, open_uri, wait_for_element, scroll_to_text).") {
+            toolDef("act", "Perform a UI action or batched sequence (tap, tap_id, long_press, swipe, text, type_into, keyevent, open_app, open_uri, wait_for_element, scroll_to_text, sleep, batch). Returns post-action snapshotId, uiDiff, nodes, and optional/auto screenshot.") {
                 putJsonObject("type") { put("type", "string"); put("description", "Action type") }
                 putJsonObject("display") { put("type", "string") }
                 putJsonObject("displayId") { put("type", "integer") }
@@ -893,6 +897,9 @@ class DeviceRpcDispatcher(
                 putJsonObject("packageName") { put("type", "string") }
                 putJsonObject("uri") { put("type", "string") }
                 putJsonObject("confirmed") { put("type", "boolean") }
+                putJsonObject("returnObservation") { put("type", "string"); put("description", "auto (default: tree+diff, auto screenshot if sparse/stuck) | tree | full | none") }
+                putJsonObject("settleMs") { put("type", "integer") }
+                putJsonObject("steps") { put("type", "array"); put("description", "For type='batch': up to 12 sequential action objects") }
             },
             toolDef("type", "Type text (ASCII or Unicode/CJK via ADBKeyboard) into the focused or targeted element.") {
                 putJsonObject("text") { put("type", "string") }
