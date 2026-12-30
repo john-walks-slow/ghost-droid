@@ -150,6 +150,7 @@ private fun GhostDroidRoot() {
     var connectInitialTab by remember { mutableIntStateOf(0) }
     var capabilitiesInitialTab by remember { mutableIntStateOf(0) }
     var requestedDisplayId by remember { mutableStateOf<Int?>(null) }
+    var displayFullscreen by remember { mutableStateOf(false) }
     val pendingNav by MainActivity.pendingDisplayNav.collectAsState()
 
     LaunchedEffect(pendingNav) {
@@ -263,6 +264,7 @@ private fun GhostDroidRoot() {
                                     containerColor = MaterialTheme.colorScheme.surface,
                                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
                                     bottomBar = {
+                                        if (!(selectedTab == 1 && displayFullscreen)) {
                                         NavigationBar {
                                             NavigationBarItem(
                                                 selected = selectedTab == 0,
@@ -284,6 +286,7 @@ private fun GhostDroidRoot() {
                                                 icon = { Icon(Icons.Rounded.Settings, contentDescription = "设置") },
                                                 label = { Text("设置") }
                                             )
+                                        }
                                         }
                                     }
                                 ) { pad ->
@@ -316,7 +319,8 @@ private fun GhostDroidRoot() {
                                                 1 -> DisplayScreen(
                                                     snackbarHostState = snackbarHostState,
                                                     requestedDisplayId = requestedDisplayId,
-                                                    onConsumeRequestedDisplay = { requestedDisplayId = null }
+                                                    onConsumeRequestedDisplay = { requestedDisplayId = null },
+                                                    onFullscreenChanged = { displayFullscreen = it }
                                                 )
 
                                                 else -> SettingsScreen(
