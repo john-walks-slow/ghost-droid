@@ -37,9 +37,16 @@ import kotlin.math.roundToInt
 
 /**
  * Draggable floating Picture-in-Picture preview overlay for active Virtual Displays.
- * Auto-appears when AI operates on a virtual display (if enabled in settings and the
- * fullscreen DisplayScreen is not already showing that display). Tapping the preview
- * jumps straight into DisplayScreen with Human Takeover enabled.
+ *
+ * Behaviors:
+ * - Visible whenever `virtualDisplayPipEnabled == true`, a virtual display is active,
+ *   and the user is NOT currently viewing it fullscreen in DisplayScreen (re-appears
+ *   automatically when returning to Home / another app).
+ * - Tapping the "接管" badge opens DisplayScreen WITH Human Takeover enabled;
+ *   tapping the title or preview surface opens DisplayScreen WITHOUT taking over.
+ * - Dragging near the left/right edge (or tapping the minimize button) docks a compact
+ *   edge pill that expands back on tap.
+ * - Dragging onto the bottom trash zone closes the PiP AND turns off the setting toggle.
  */
 class VirtualDisplayPipManager(
     private val context: Context,
@@ -54,53 +61,79 @@ class VirtualDisplayPipManager(
     @Volatile
     private var fullscreenPreviewDisplayId: Int? = null
 
+    @Volatile
+    private var lastActiveDisplayId: Int? = null
+
     private var pipContainer: View? = null
     private var pipParams: WindowManager.LayoutParams? = null
+    private var trashView: TextView? = null
+    private var trashParams: WindowManager.LayoutParams? = null
+    private var trashAttached = false
+
     private var currentInfo: VirtualDisplayInfo? = null
     private var attached = false
-
-    private val idleHideRunnable = Runnable {
-        dismiss(detachSurface = true)
-    }
+    private var minimized = false
+    private var dockedOnLeft = false
+    private var lastExpandedY: Int = -1
+    private var lastExpandedX: Int = -1
 
     fun hasOverlayPermission(): Boolean = Settings.canDrawOverlays(appContext)
 
     fun setFullscreenPreviewDisplayId(displayId: Int?) {
+        val prevFullscreen = fullscreenPreviewDisplayId
         fullscreenPreviewDisplayId = displayId
         if (displayId != null) {
-            // Release PiP immediately without detaching the display if fullscreen is taking over
+            lastActiveDisplayId = displayId
             mainHandler.post {
                 if (attached && currentInfo?.displayId == displayId) {
-                    removeViewOnly()
+                    removePipViewOnly()
+                    removeTrashView()
                 } else if (attached) {
                     dismiss(detachSurface = true)
                 }
+            }
+        } else if (prevFullscreen != null) {
+            // Leaving DisplayScreen (e.g. pressing Home or switching tabs) -> re-show PiP if still active!
+            lastActiveDisplayId = prevFullscreen
+            maybeShowForActiveDisplay(prevFullscreen)
+        }
+    }
+
+    fun onVirtualDisplayCreated(info: VirtualDisplayInfo) {
+        lastActiveDisplayId = info.displayId
+        if (configStore.config.value.virtualDisplayPipEnabled && hasOverlayPermission()) {
+            if (fullscreenPreviewDisplayId != info.displayId) {
+                mainHandler.post { showForDisplay(info) }
             }
         }
     }
 
     fun notifyVirtualDisplayActivity(displayId: Int) {
         if (displayId <= 0) return
+        lastActiveDisplayId = displayId
+        maybeShowForActiveDisplay(displayId)
+    }
+
+    fun maybeShowForActiveDisplay(preferredDisplayId: Int? = lastActiveDisplayId) {
         val cfg = configStore.config.value
         if (!cfg.virtualDisplayPipEnabled) return
         if (!hasOverlayPermission()) return
-        if (fullscreenPreviewDisplayId == displayId) return
 
-        // Fast path: already showing this display — just reset idle hide timer
-        val shown = currentInfo
-        if (attached && shown != null && shown.displayId == displayId) {
-            mainHandler.post {
-                mainHandler.removeCallbacks(idleHideRunnable)
-                mainHandler.postDelayed(idleHideRunnable, PIP_IDLE_HIDE_MS)
-            }
-            return
-        }
+        val targetId = preferredDisplayId
+        if (targetId != null && fullscreenPreviewDisplayId == targetId) return
+        if (attached && currentInfo != null && (targetId == null || currentInfo?.displayId == targetId)) return
 
         scope.launch {
-            val info = runCatching {
-                shizukuManager.listVirtualDisplaysParsed().firstOrNull { it.displayId == displayId }
-            }.getOrNull() ?: return@launch
-            if (fullscreenPreviewDisplayId == displayId) return@launch
+            val all = runCatching { shizukuManager.listVirtualDisplaysParsed() }.getOrDefault(emptyList())
+            val info = if (targetId != null) {
+                all.firstOrNull { it.displayId == targetId } ?: all.firstOrNull()
+            } else {
+                all.firstOrNull()
+            } ?: return@launch
+
+            lastActiveDisplayId = info.displayId
+            if (fullscreenPreviewDisplayId == info.displayId) return@launch
+            if (!configStore.config.value.virtualDisplayPipEnabled) return@launch
             mainHandler.post {
                 showForDisplay(info)
             }
@@ -108,6 +141,7 @@ class VirtualDisplayPipManager(
     }
 
     fun dismissIfShowing(displayId: Int) {
+        if (lastActiveDisplayId == displayId) lastActiveDisplayId = null
         mainHandler.post {
             if (currentInfo?.displayId == displayId) {
                 dismiss(detachSurface = true)
@@ -117,16 +151,24 @@ class VirtualDisplayPipManager(
 
     fun dismiss(detachSurface: Boolean = true) {
         mainHandler.post {
-            mainHandler.removeCallbacks(idleHideRunnable)
+            removeTrashView()
             val prevId = currentInfo?.displayId
-            removeViewOnly()
+            removePipViewOnly()
             if (detachSurface && prevId != null && fullscreenPreviewDisplayId != prevId) {
                 shizukuManager.detachPreviewSurface(prevId)
             }
         }
     }
 
-    private fun removeViewOnly() {
+    private fun closeAndDisableSetting() {
+        val currentCfg = configStore.config.value
+        if (currentCfg.virtualDisplayPipEnabled) {
+            configStore.save(currentCfg.copy(virtualDisplayPipEnabled = false))
+        }
+        dismiss(detachSurface = true)
+    }
+
+    private fun removePipViewOnly() {
         val view = pipContainer
         if (attached && view != null) {
             runCatching { windowManager?.removeViewImmediate(view) }
@@ -137,27 +179,236 @@ class VirtualDisplayPipManager(
         currentInfo = null
     }
 
-    @SuppressLint("ClickableViewAccessibility")
+    private fun ensureTrashView(): TextView? {
+        val wm = windowManager ?: return null
+        if (trashAttached && trashView != null) return trashView
+
+        val tv = TextView(appContext).apply {
+            text = "×  拖到此处关闭浮窗"
+            setTextColor(Color.parseColor("#FEE2E2"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            gravity = Gravity.CENTER
+            setPadding(dp(18f).roundToInt(), dp(10f).roundToInt(), dp(18f).roundToInt(), dp(10f).roundToInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(999f)
+                setColor(Color.parseColor("#CC991B1B"))
+                setStroke(dp(1.2f).roundToInt().coerceAtLeast(1), Color.parseColor("#FFFCA5A5"))
+            }
+            elevation = dp(12f)
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(48f).roundToInt()
+        }
+        runCatching {
+            wm.addView(tv, lp)
+            trashView = tv
+            trashParams = lp
+            trashAttached = true
+        }
+        return trashView
+    }
+
+    private fun highlightTrashView(active: Boolean) {
+        val tv = trashView ?: return
+        tv.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(999f)
+            if (active) {
+                setColor(Color.parseColor("#E6DC2626"))
+                setStroke(dp(2f).roundToInt().coerceAtLeast(2), Color.WHITE)
+            } else {
+                setColor(Color.parseColor("#CC991B1B"))
+                setStroke(dp(1.2f).roundToInt().coerceAtLeast(1), Color.parseColor("#FFFCA5A5"))
+            }
+        }
+        tv.text = if (active) "松手关闭浮窗并关开关" else "×  拖到此处关闭浮窗"
+        tv.animate().scaleX(if (active) 1.08f else 1f).scaleY(if (active) 1.08f else 1f).setDuration(120).start()
+    }
+
+    private fun removeTrashView() {
+        val tv = trashView
+        if (trashAttached && tv != null) {
+            runCatching { windowManager?.removeViewImmediate(tv) }
+        }
+        trashAttached = false
+        trashView = null
+        trashParams = null
+    }
+
+    private fun isOverTrashZone(rawY: Float): Boolean {
+        val dm = appContext.resources.displayMetrics
+        return rawY >= dm.heightPixels - dp(128f)
+    }
+
     private fun showForDisplay(info: VirtualDisplayInfo) {
         val wm = windowManager ?: return
         if (!hasOverlayPermission()) return
+        if (!configStore.config.value.virtualDisplayPipEnabled) return
         if (fullscreenPreviewDisplayId == info.displayId) return
 
-        mainHandler.removeCallbacks(idleHideRunnable)
-
-        // If switching from another display, tear down the old overlay cleanly first
+        // Switch cleanly if display changed or already attached
         if (attached && currentInfo?.displayId != info.displayId) {
             val prevId = currentInfo?.displayId
-            removeViewOnly()
+            removePipViewOnly()
             if (prevId != null && fullscreenPreviewDisplayId != prevId) {
                 shizukuManager.detachPreviewSurface(prevId)
             }
         }
-        if (attached && currentInfo?.displayId == info.displayId) {
-            mainHandler.postDelayed(idleHideRunnable, PIP_IDLE_HIDE_MS)
-            return
+        if (attached && currentInfo?.displayId == info.displayId) return
+
+        if (minimized) {
+            showMinimizedTab(wm, info)
+        } else {
+            showExpandedCard(wm, info)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showMinimizedTab(wm: WindowManager, info: VirtualDisplayInfo) {
+        val dm = appContext.resources.displayMetrics
+        val tabW = dp(38f).roundToInt()
+        val tabH = dp(64f).roundToInt()
+
+        val tab = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                val r = dp(14f)
+                cornerRadii = if (dockedOnLeft) {
+                    floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+                } else {
+                    floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+                }
+                setColor(Color.parseColor("#E6141923"))
+                setStroke(dp(1.2f).roundToInt().coerceAtLeast(1), Color.parseColor("#9938BDF8"))
+            }
+            elevation = dp(10f)
         }
 
+        val dot = View(appContext).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#38BDF8"))
+            }
+        }
+        tab.addView(dot, LinearLayout.LayoutParams(dp(8f).roundToInt(), dp(8f).roundToInt()).apply {
+            bottomMargin = dp(4f).roundToInt()
+        })
+
+        val label = TextView(appContext).apply {
+            text = "#${info.displayId}"
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            gravity = Gravity.CENTER
+        }
+        tab.addView(label)
+
+        val defaultY = resolveStatusBarHeightPx() + dp(120f).roundToInt()
+        val lp = WindowManager.LayoutParams(
+            tabW,
+            tabH,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = if (dockedOnLeft) 0 else (dm.widthPixels - tabW).coerceAtLeast(0)
+            y = (if (lastExpandedY > 0) lastExpandedY else defaultY)
+                .coerceIn(resolveStatusBarHeightPx(), (dm.heightPixels - tabH - dp(40f).roundToInt()).coerceAtLeast(0))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
+        var downRawX = 0f
+        var downRawY = 0f
+        var startY = 0
+        var dragging = false
+        var overTrash = false
+
+        tab.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startY = lp.y
+                    dragging = false
+                    overTrash = false
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = (event.rawY - downRawY).roundToInt()
+                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        dragging = true
+                        ensureTrashView()
+                    }
+                    if (dragging) {
+                        lp.y = (startY + dy).coerceIn(
+                            resolveStatusBarHeightPx(),
+                            (dm.heightPixels - tabH - dp(40f).roundToInt()).coerceAtLeast(0)
+                        )
+                        lastExpandedY = lp.y
+                        dockedOnLeft = event.rawX < dm.widthPixels / 2f
+                        lp.x = if (dockedOnLeft) 0 else (dm.widthPixels - tabW).coerceAtLeast(0)
+                        runCatching { wm.updateViewLayout(tab, lp) }
+                        val nowOver = isOverTrashZone(event.rawY)
+                        if (nowOver != overTrash) {
+                            overTrash = nowOver
+                            highlightTrashView(nowOver)
+                        }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    removeTrashView()
+                    if (overTrash) {
+                        closeAndDisableSetting()
+                    } else if (!dragging) {
+                        // Tap edge pill -> expand back to live PiP preview
+                        minimized = false
+                        removePipViewOnly()
+                        showExpandedCard(wm, info)
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    removeTrashView()
+                    true
+                }
+
+                else -> false
+            }
+        }
+
+        runCatching {
+            wm.addView(tab, lp)
+            pipContainer = tab
+            pipParams = lp
+            currentInfo = info
+            attached = true
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showExpandedCard(wm: WindowManager, info: VirtualDisplayInfo) {
         val ratio = (info.width.toFloat() / info.height.coerceAtLeast(1).toFloat()).coerceIn(0.42f, 2.2f)
         val isLandscape = ratio > 1.05f
         val previewW: Int
@@ -178,14 +429,12 @@ class VirtualDisplayPipManager(
             }
         }
 
-        val cornerRadiusPx = dp(16f)
         val borderPad = dp(4f).roundToInt()
-
         val card = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = cornerRadiusPx
+                cornerRadius = dp(16f)
                 setColor(Color.parseColor("#EC141923"))
                 setStroke(dp(1.2f).roundToInt().coerceAtLeast(1), Color.parseColor("#887DD3FC"))
             }
@@ -193,7 +442,7 @@ class VirtualDisplayPipManager(
             setPadding(borderPad, dp(4f).roundToInt(), borderPad, borderPad)
         }
 
-        // Compact header bar: cyan live dot + display title + close button
+        // Compact header bar: cyan live dot + display title (opens without takeover) + minimize button
         val header = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -225,16 +474,18 @@ class VirtualDisplayPipManager(
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         )
 
-        val closeBtn = TextView(appContext).apply {
-            text = "×"
+        val minimizeBtn = TextView(appContext).apply {
+            text = "—"
             setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
-            setOnClickListener { dismiss(detachSurface = true) }
+            setOnClickListener {
+                dockToEdge(wm, info, toLeft = dockedOnLeft)
+            }
         }
         header.addView(
-            closeBtn,
-            LinearLayout.LayoutParams(dp(24f).roundToInt(), dp(22f).roundToInt())
+            minimizeBtn,
+            LinearLayout.LayoutParams(dp(26f).roundToInt(), dp(22f).roundToInt())
         )
         card.addView(
             header,
@@ -298,16 +549,19 @@ class VirtualDisplayPipManager(
             )
         )
 
-        // Subtle "点击接管" pill at bottom of preview
+        // Dedicated "接管" pill at bottom of preview -> ONLY this opens WITH takeover!
         val takeoverBadge = TextView(appContext).apply {
-            text = "点击接管"
-            setTextColor(Color.parseColor("#F8FAFC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            setPadding(dp(8f).roundToInt(), dp(3f).roundToInt(), dp(8f).roundToInt(), dp(3f).roundToInt())
+            text = "接管"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(dp(12f).roundToInt(), dp(3.5f).roundToInt(), dp(12f).roundToInt(), dp(3.5f).roundToInt())
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(999f)
-                setColor(Color.parseColor("#BF0F172A"))
+                setColor(Color.parseColor("#E6BAE6FD"))
+            }
+            setOnClickListener {
+                openFullscreen(info.displayId, autoTakeover = true)
             }
         }
         previewFrame.addView(
@@ -325,8 +579,8 @@ class VirtualDisplayPipManager(
 
         val dm = appContext.resources.displayMetrics
         val cardOuterW = previewW + borderPad * 2
-        val initialX = (dm.widthPixels - cardOuterW - dp(14f).roundToInt()).coerceAtLeast(0)
-        val initialY = resolveStatusBarHeightPx() + dp(72f).roundToInt()
+        val defaultX = (dm.widthPixels - cardOuterW - dp(14f).roundToInt()).coerceAtLeast(0)
+        val defaultY = resolveStatusBarHeightPx() + dp(72f).roundToInt()
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -337,23 +591,27 @@ class VirtualDisplayPipManager(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = initialX
-            y = initialY
+            x = (if (lastExpandedX >= 0) lastExpandedX else defaultX)
+                .coerceIn(0, (dm.widthPixels - cardOuterW).coerceAtLeast(0))
+            y = (if (lastExpandedY >= 0) lastExpandedY else defaultY)
+                .coerceIn(resolveStatusBarHeightPx(), (dm.heightPixels - previewH - dp(40f).roundToInt()).coerceAtLeast(0))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
 
-        // Drag + tap-to-takeover touch handler
+        // Drag + edge-minimize + trash-to-close + tap-to-view (NO takeover)
         val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
+        val edgeSnapThresholdPx = dp(22f)
         var downRawX = 0f
         var downRawY = 0f
         var startX = 0
         var startY = 0
         var dragging = false
+        var overTrash = false
 
-        val dragAndTapListener = View.OnTouchListener { _, event ->
+        val dragAndViewListener = View.OnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
@@ -361,7 +619,7 @@ class VirtualDisplayPipManager(
                     startX = lp.x
                     startY = lp.y
                     dragging = false
-                    mainHandler.removeCallbacks(idleHideRunnable)
+                    overTrash = false
                     true
                 }
 
@@ -370,26 +628,56 @@ class VirtualDisplayPipManager(
                     val dy = (event.rawY - downRawY).roundToInt()
                     if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         dragging = true
+                        ensureTrashView()
                     }
                     if (dragging && attached && pipContainer != null) {
-                        lp.x = (startX + dx).coerceIn(0, (dm.widthPixels - cardOuterW).coerceAtLeast(0))
-                        lp.y = (startY + dy).coerceIn(0, (dm.heightPixels - previewH - dp(40f).roundToInt()).coerceAtLeast(0))
+                        lp.x = (startX + dx).coerceIn(
+                            -(cardOuterW / 3),
+                            (dm.widthPixels - cardOuterW + cardOuterW / 3).coerceAtLeast(0)
+                        )
+                        lp.y = (startY + dy).coerceIn(
+                            resolveStatusBarHeightPx(),
+                            (dm.heightPixels - previewH - dp(40f).roundToInt()).coerceAtLeast(0)
+                        )
+                        lastExpandedY = lp.y
                         runCatching { wm.updateViewLayout(card, lp) }
+                        val nowOver = isOverTrashZone(event.rawY)
+                        if (nowOver != overTrash) {
+                            overTrash = nowOver
+                            highlightTrashView(nowOver)
+                        }
                     }
                     true
                 }
 
                 MotionEvent.ACTION_UP -> {
-                    if (!dragging) {
-                        openFullscreenAndTakeover(info.displayId)
+                    removeTrashView()
+                    if (overTrash) {
+                        closeAndDisableSetting()
+                    } else if (!dragging) {
+                        // Tapping preview or title opens DisplayScreen WITHOUT taking over
+                        openFullscreen(info.displayId, autoTakeover = false)
                     } else {
-                        mainHandler.postDelayed(idleHideRunnable, PIP_IDLE_HIDE_MS)
+                        val nearLeft = lp.x < -edgeSnapThresholdPx || event.rawX < edgeSnapThresholdPx
+                        val nearRight = lp.x > dm.widthPixels - cardOuterW + edgeSnapThresholdPx ||
+                            event.rawX > dm.widthPixels - edgeSnapThresholdPx
+                        if (nearLeft) {
+                            dockToEdge(wm, info, toLeft = true)
+                        } else if (nearRight) {
+                            dockToEdge(wm, info, toLeft = false)
+                        } else {
+                            // Snap safely inside screen bounds
+                            lp.x = lp.x.coerceIn(0, (dm.widthPixels - cardOuterW).coerceAtLeast(0))
+                            lastExpandedX = lp.x
+                            dockedOnLeft = (lp.x + cardOuterW / 2) < dm.widthPixels / 2
+                            runCatching { wm.updateViewLayout(card, lp) }
+                        }
                     }
                     true
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
-                    mainHandler.postDelayed(idleHideRunnable, PIP_IDLE_HIDE_MS)
+                    removeTrashView()
                     true
                 }
 
@@ -397,8 +685,8 @@ class VirtualDisplayPipManager(
             }
         }
 
-        previewFrame.setOnTouchListener(dragAndTapListener)
-        title.setOnTouchListener(dragAndTapListener)
+        previewFrame.setOnTouchListener(dragAndViewListener)
+        title.setOnTouchListener(dragAndViewListener)
 
         runCatching {
             wm.addView(card, lp)
@@ -406,13 +694,25 @@ class VirtualDisplayPipManager(
             pipParams = lp
             currentInfo = info
             attached = true
-            mainHandler.postDelayed(idleHideRunnable, PIP_IDLE_HIDE_MS)
         }
     }
 
-    private fun openFullscreenAndTakeover(displayId: Int) {
+    private fun dockToEdge(wm: WindowManager, info: VirtualDisplayInfo, toLeft: Boolean) {
+        dockedOnLeft = toLeft
+        minimized = true
+        val prevId = currentInfo?.displayId
+        removePipViewOnly()
+        if (prevId != null && fullscreenPreviewDisplayId != prevId) {
+            shizukuManager.detachPreviewSurface(prevId)
+        }
+        showMinimizedTab(wm, info)
+    }
+
+    private fun openFullscreen(displayId: Int, autoTakeover: Boolean) {
         dismiss(detachSurface = true)
-        shizukuManager.setHumanTakeover(true)
+        if (autoTakeover) {
+            shizukuManager.setHumanTakeover(true)
+        }
         val intent = Intent(appContext, MainActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -421,7 +721,7 @@ class VirtualDisplayPipManager(
             )
             putExtra(MainActivity.EXTRA_OPEN_TAB, 1)
             putExtra(MainActivity.EXTRA_VIRTUAL_DISPLAY_ID, displayId)
-            putExtra(MainActivity.EXTRA_AUTO_TAKEOVER, true)
+            putExtra(MainActivity.EXTRA_AUTO_TAKEOVER, autoTakeover)
         }
         runCatching { appContext.startActivity(intent) }
     }
@@ -437,8 +737,4 @@ class VirtualDisplayPipManager(
 
     private fun dp(value: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, appContext.resources.displayMetrics)
-
-    companion object {
-        private const val PIP_IDLE_HIDE_MS = 25_000L
-    }
 }

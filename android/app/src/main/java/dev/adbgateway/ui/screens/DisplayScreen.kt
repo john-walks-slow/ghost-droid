@@ -58,6 +58,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.adbgateway.AdbGatewayApp
@@ -368,11 +371,28 @@ fun DisplayScreen(
                 val latestDisplay by rememberUpdatedState(activeDisplay)
                 val latestTakeover by rememberUpdatedState(humanTakeover)
 
-                DisposableEffect(activeDisplay.displayId) {
-                    app.virtualDisplayPipManager.setFullscreenPreviewDisplayId(activeDisplay.displayId)
+                val lifecycleOwner = LocalLifecycleOwner.current
+                DisposableEffect(lifecycleOwner, activeDisplay.displayId) {
+                    val vdId = activeDisplay.displayId
+                    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                        app.virtualDisplayPipManager.setFullscreenPreviewDisplayId(vdId)
+                    }
+                    val observer = LifecycleEventObserver { _, event ->
+                        when (event) {
+                            Lifecycle.Event.ON_RESUME -> {
+                                app.virtualDisplayPipManager.setFullscreenPreviewDisplayId(vdId)
+                            }
+                            Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                                app.virtualDisplayPipManager.setFullscreenPreviewDisplayId(null)
+                            }
+                            else -> Unit
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose {
+                        lifecycleOwner.lifecycle.removeObserver(observer)
                         app.virtualDisplayPipManager.setFullscreenPreviewDisplayId(null)
-                        app.shizukuManager.detachPreviewSurface(activeDisplay.displayId)
+                        app.shizukuManager.detachPreviewSurface(vdId)
                     }
                 }
 
