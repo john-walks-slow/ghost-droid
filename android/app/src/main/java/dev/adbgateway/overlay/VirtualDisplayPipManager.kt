@@ -1,10 +1,14 @@
 package dev.adbgateway.overlay
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -14,13 +18,17 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -33,20 +41,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Draggable floating Picture-in-Picture preview overlay for active Virtual Displays.
+ * Material 3 / Android Bubbles-grade floating Picture-in-Picture overlay for Virtual Displays.
  *
- * Behaviors:
- * - Visible whenever `virtualDisplayPipEnabled == true`, a virtual display is active,
- *   and the user is NOT currently viewing it fullscreen in DisplayScreen (re-appears
- *   automatically when returning to Home / another app).
- * - Tapping the "接管" badge opens DisplayScreen WITH Human Takeover enabled;
- *   tapping the title or preview surface opens DisplayScreen WITHOUT taking over.
- * - Dragging near the left/right edge (or tapping the minimize button) docks a compact
- *   edge pill that expands back on tap.
- * - Dragging onto the bottom trash zone closes the PiP AND turns off the setting toggle.
+ * - Dynamic Light/Dark M3 tonal palette, rounded 24dp card, crisp stroke vector icons.
+ * - True circular 56dp collapsed Bubble with magnetic edge-snap spring physics & VelocityTracker fling.
+ * - Magnetic circular bottom dismiss target with haptic feedback; dropping there disables the setting.
+ * - Dedicated "接管" tonal pill opens DisplayScreen WITH Human Takeover; tapping title/preview is view-only.
+ * - Persistent lifecycle: automatically reappears whenever leaving DisplayScreen while enabled & active.
  */
 class VirtualDisplayPipManager(
     private val context: Context,
@@ -66,16 +71,67 @@ class VirtualDisplayPipManager(
 
     private var pipContainer: View? = null
     private var pipParams: WindowManager.LayoutParams? = null
-    private var trashView: TextView? = null
-    private var trashParams: WindowManager.LayoutParams? = null
-    private var trashAttached = false
+    private var activeAnim: ValueAnimator? = null
+
+    private var dismissTarget: DismissCircleView? = null
+    private var dismissParams: WindowManager.LayoutParams? = null
+    private var dismissAttached = false
 
     private var currentInfo: VirtualDisplayInfo? = null
     private var attached = false
     private var minimized = false
     private var dockedOnLeft = false
-    private var lastExpandedY: Int = -1
     private var lastExpandedX: Int = -1
+    private var lastExpandedY: Int = -1
+    private var lastBubbleY: Int = -1
+
+    private data class Palette(
+        val surface: Int,
+        val surfaceVariant: Int,
+        val onSurface: Int,
+        val onSurfaceVariant: Int,
+        val outline: Int,
+        val primary: Int,
+        val primaryContainer: Int,
+        val onPrimaryContainer: Int,
+        val error: Int,
+        val errorContainer: Int,
+        val onErrorContainer: Int
+    )
+
+    private fun currentPalette(): Palette {
+        val night = (appContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        return if (night) {
+            Palette(
+                surface = Color.parseColor("#F0232731"),
+                surfaceVariant = Color.parseColor("#FF2E3340"),
+                onSurface = Color.parseColor("#FFE5E8F0"),
+                onSurfaceVariant = Color.parseColor("#FFAAB3C5"),
+                outline = Color.parseColor("#44AAB3C5"),
+                primary = Color.parseColor("#FF60A5FA"),
+                primaryContainer = Color.parseColor("#FF1D3B63"),
+                onPrimaryContainer = Color.parseColor("#FFD6E6FF"),
+                error = Color.parseColor("#FFFFB4AB"),
+                errorContainer = Color.parseColor("#FF93000A"),
+                onErrorContainer = Color.parseColor("#FFFFDAD6")
+            )
+        } else {
+            Palette(
+                surface = Color.parseColor("#F2F4F6FB"),
+                surfaceVariant = Color.parseColor("#FFE6EAF2"),
+                onSurface = Color.parseColor("#FF1A1D24"),
+                onSurfaceVariant = Color.parseColor("#FF586070"),
+                outline = Color.parseColor("#331A1D24"),
+                primary = Color.parseColor("#FF1D4ED8"),
+                primaryContainer = Color.parseColor("#FFD6E6FF"),
+                onPrimaryContainer = Color.parseColor("#FF0B2545"),
+                error = Color.parseColor("#FFBA1A1A"),
+                errorContainer = Color.parseColor("#FFFFDAD6"),
+                onErrorContainer = Color.parseColor("#FF410002")
+            )
+        }
+    }
 
     fun hasOverlayPermission(): Boolean = Settings.canDrawOverlays(appContext)
 
@@ -87,13 +143,12 @@ class VirtualDisplayPipManager(
             mainHandler.post {
                 if (attached && currentInfo?.displayId == displayId) {
                     removePipViewOnly()
-                    removeTrashView()
+                    removeDismissTarget()
                 } else if (attached) {
                     dismiss(detachSurface = true)
                 }
             }
         } else if (prevFullscreen != null) {
-            // Leaving DisplayScreen (e.g. pressing Home or switching tabs) -> re-show PiP if still active!
             lastActiveDisplayId = prevFullscreen
             maybeShowForActiveDisplay(prevFullscreen)
         }
@@ -151,7 +206,9 @@ class VirtualDisplayPipManager(
 
     fun dismiss(detachSurface: Boolean = true) {
         mainHandler.post {
-            removeTrashView()
+            activeAnim?.cancel()
+            activeAnim = null
+            removeDismissTarget()
             val prevId = currentInfo?.displayId
             removePipViewOnly()
             if (detachSurface && prevId != null && fullscreenPreviewDisplayId != prevId) {
@@ -169,6 +226,8 @@ class VirtualDisplayPipManager(
     }
 
     private fun removePipViewOnly() {
+        activeAnim?.cancel()
+        activeAnim = null
         val view = pipContainer
         if (attached && view != null) {
             runCatching { windowManager?.removeViewImmediate(view) }
@@ -179,27 +238,60 @@ class VirtualDisplayPipManager(
         currentInfo = null
     }
 
-    private fun ensureTrashView(): TextView? {
-        val wm = windowManager ?: return null
-        if (trashAttached && trashView != null) return trashView
-
-        val tv = TextView(appContext).apply {
-            text = "×  拖到此处关闭浮窗"
-            setTextColor(Color.parseColor("#FEE2E2"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            gravity = Gravity.CENTER
-            setPadding(dp(18f).roundToInt(), dp(10f).roundToInt(), dp(18f).roundToInt(), dp(10f).roundToInt())
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(999f)
-                setColor(Color.parseColor("#CC991B1B"))
-                setStroke(dp(1.2f).roundToInt().coerceAtLeast(1), Color.parseColor("#FFFCA5A5"))
+    private fun animatePosition(
+        view: View,
+        lp: WindowManager.LayoutParams,
+        targetX: Int,
+        targetY: Int,
+        overshoot: Boolean = false,
+        durationMs: Long = 260L,
+        onEnd: (() -> Unit)? = null
+    ) {
+        val wm = windowManager ?: return
+        activeAnim?.cancel()
+        val startX = lp.x
+        val startY = lp.y
+        if (startX == targetX && startY == targetY) {
+            onEnd?.invoke()
+            return
+        }
+        activeAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = if (overshoot) OvershootInterpolator(1.05f) else DecelerateInterpolator(2.0f)
+            addUpdateListener { anim ->
+                if (!attached || pipContainer !== view) {
+                    anim.cancel()
+                    return@addUpdateListener
+                }
+                val f = anim.animatedValue as Float
+                lp.x = startX + ((targetX - startX) * f).roundToInt()
+                lp.y = startY + ((targetY - startY) * f).roundToInt()
+                runCatching { wm.updateViewLayout(view, lp) }
             }
-            elevation = dp(12f)
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    onEnd?.invoke()
+                }
+            })
+            start()
+        }
+    }
+
+    private fun ensureDismissTarget(): DismissCircleView? {
+        val wm = windowManager ?: return null
+        if (dismissAttached && dismissTarget != null) return dismissTarget
+
+        val size = dp(64f).roundToInt()
+        val pal = currentPalette()
+        val view = DismissCircleView(appContext, pal.surface, pal.onSurface, pal.errorContainer, pal.onErrorContainer).apply {
+            alpha = 0f
+            scaleX = 0.72f
+            scaleY = 0.72f
+            elevation = dp(10f)
         }
         val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            size,
+            size,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -207,47 +299,52 @@ class VirtualDisplayPipManager(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = dp(48f).roundToInt()
+            y = resolveNavBarHeightPx() + dp(28f).roundToInt()
         }
         runCatching {
-            wm.addView(tv, lp)
-            trashView = tv
-            trashParams = lp
-            trashAttached = true
+            wm.addView(view, lp)
+            dismissTarget = view
+            dismissParams = lp
+            dismissAttached = true
+            view.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(200L)
+                .setInterpolator(OvershootInterpolator(1.4f))
+                .start()
         }
-        return trashView
+        return dismissTarget
     }
 
-    private fun highlightTrashView(active: Boolean) {
-        val tv = trashView ?: return
-        tv.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(999f)
-            if (active) {
-                setColor(Color.parseColor("#E6DC2626"))
-                setStroke(dp(2f).roundToInt().coerceAtLeast(2), Color.WHITE)
-            } else {
-                setColor(Color.parseColor("#CC991B1B"))
-                setStroke(dp(1.2f).roundToInt().coerceAtLeast(1), Color.parseColor("#FFFCA5A5"))
+    private fun removeDismissTarget() {
+        val view = dismissTarget ?: return
+        dismissAttached = false
+        dismissTarget = null
+        dismissParams = null
+        view.animate()
+            .alpha(0f)
+            .scaleX(0.65f)
+            .scaleY(0.65f)
+            .setDuration(150L)
+            .withEndAction {
+                runCatching { windowManager?.removeViewImmediate(view) }
             }
-        }
-        tv.text = if (active) "松手关闭浮窗并关开关" else "×  拖到此处关闭浮窗"
-        tv.animate().scaleX(if (active) 1.08f else 1f).scaleY(if (active) 1.08f else 1f).setDuration(120).start()
+            .start()
     }
 
-    private fun removeTrashView() {
-        val tv = trashView
-        if (trashAttached && tv != null) {
-            runCatching { windowManager?.removeViewImmediate(tv) }
-        }
-        trashAttached = false
-        trashView = null
-        trashParams = null
-    }
-
-    private fun isOverTrashZone(rawY: Float): Boolean {
+    private fun dismissCenter(): Pair<Float, Float> {
         val dm = appContext.resources.displayMetrics
-        return rawY >= dm.heightPixels - dp(128f)
+        val cx = dm.widthPixels / 2f
+        val size = dp(64f)
+        val bottomMargin = resolveNavBarHeightPx() + dp(28f)
+        val cy = dm.heightPixels - bottomMargin - size / 2f
+        return cx to cy
+    }
+
+    private fun isOverDismissMagnet(rawX: Float, rawY: Float): Boolean {
+        val (cx, cy) = dismissCenter()
+        return hypot(rawX - cx, rawY - cy) <= dp(78f)
     }
 
     private fun showForDisplay(info: VirtualDisplayInfo) {
@@ -256,7 +353,6 @@ class VirtualDisplayPipManager(
         if (!configStore.config.value.virtualDisplayPipEnabled) return
         if (fullscreenPreviewDisplayId == info.displayId) return
 
-        // Switch cleanly if display changed or already attached
         if (attached && currentInfo?.displayId != info.displayId) {
             val prevId = currentInfo?.displayId
             removePipViewOnly()
@@ -267,66 +363,73 @@ class VirtualDisplayPipManager(
         if (attached && currentInfo?.displayId == info.displayId) return
 
         if (minimized) {
-            showMinimizedTab(wm, info)
+            showCollapsedBubble(wm, info)
         } else {
             showExpandedCard(wm, info)
         }
     }
 
+    /**
+     * Native Android Bubbles-style circular 56dp edge-docked bubble.
+     */
     @SuppressLint("ClickableViewAccessibility")
-    private fun showMinimizedTab(wm: WindowManager, info: VirtualDisplayInfo) {
+    private fun showCollapsedBubble(wm: WindowManager, info: VirtualDisplayInfo) {
         val dm = appContext.resources.displayMetrics
-        val tabW = dp(38f).roundToInt()
-        val tabH = dp(64f).roundToInt()
+        val pal = currentPalette()
+        val size = dp(56f).roundToInt()
+        val tuckPx = dp(6f).roundToInt()
+        val safeTop = resolveStatusBarHeightPx() + dp(10f).roundToInt()
+        val safeBottom = (dm.heightPixels - resolveNavBarHeightPx() - size - dp(16f).roundToInt()).coerceAtLeast(safeTop)
 
-        val tab = LinearLayout(appContext).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+        val bubble = FrameLayout(appContext).apply {
             background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                val r = dp(14f)
-                cornerRadii = if (dockedOnLeft) {
-                    floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
-                } else {
-                    floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
-                }
-                setColor(Color.parseColor("#E6141923"))
-                setStroke(dp(1.2f).roundToInt().coerceAtLeast(1), Color.parseColor("#9938BDF8"))
+                shape = GradientDrawable.OVAL
+                setColor(pal.surface)
+                setStroke(dp(1.5f).roundToInt().coerceAtLeast(1), pal.primary)
             }
             elevation = dp(10f)
+            alpha = 0f
+            scaleX = 0.7f
+            scaleY = 0.7f
         }
 
+        val inner = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
         val dot = View(appContext).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#38BDF8"))
+                setColor(pal.primary)
             }
         }
-        tab.addView(dot, LinearLayout.LayoutParams(dp(8f).roundToInt(), dp(8f).roundToInt()).apply {
-            bottomMargin = dp(4f).roundToInt()
+        inner.addView(dot, LinearLayout.LayoutParams(dp(8f).roundToInt(), dp(8f).roundToInt()).apply {
+            bottomMargin = dp(2f).roundToInt()
         })
-
-        val label = TextView(appContext).apply {
+        val idLabel = TextView(appContext).apply {
             text = "#${info.displayId}"
-            setTextColor(Color.parseColor("#F1F5F9"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextColor(pal.onSurface)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            paint.isFakeBoldText = true
             gravity = Gravity.CENTER
         }
-        tab.addView(label)
+        inner.addView(idLabel)
+        bubble.addView(inner, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
-        val defaultY = resolveStatusBarHeightPx() + dp(120f).roundToInt()
+        val defaultY = safeTop + dp(110f).roundToInt()
+        val dockedX = if (dockedOnLeft) -tuckPx else (dm.widthPixels - size + tuckPx)
         val lp = WindowManager.LayoutParams(
-            tabW,
-            tabH,
+            size,
+            size,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = if (dockedOnLeft) 0 else (dm.widthPixels - tabW).coerceAtLeast(0)
-            y = (if (lastExpandedY > 0) lastExpandedY else defaultY)
-                .coerceIn(resolveStatusBarHeightPx(), (dm.heightPixels - tabH - dp(40f).roundToInt()).coerceAtLeast(0))
+            x = dockedX
+            y = (if (lastBubbleY >= 0) lastBubbleY else defaultY).coerceIn(safeTop, safeBottom)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -336,61 +439,87 @@ class VirtualDisplayPipManager(
         val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
         var downRawX = 0f
         var downRawY = 0f
+        var startX = 0
         var startY = 0
         var dragging = false
-        var overTrash = false
+        var overMagnet = false
+        var velocityTracker: VelocityTracker? = null
 
-        tab.setOnTouchListener { _, event ->
+        bubble.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    activeAnim?.cancel()
                     downRawX = event.rawX
                     downRawY = event.rawY
+                    startX = lp.x
                     startY = lp.y
                     dragging = false
-                    overTrash = false
+                    overMagnet = false
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
+                    v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(100).start()
                     true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
+                    velocityTracker?.addMovement(event)
+                    val dx = (event.rawX - downRawX).roundToInt()
                     val dy = (event.rawY - downRawY).roundToInt()
                     if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         dragging = true
-                        ensureTrashView()
+                        v.animate().scaleX(1.04f).scaleY(1.04f).setDuration(120).start()
+                        ensureDismissTarget()
                     }
                     if (dragging) {
-                        lp.y = (startY + dy).coerceIn(
-                            resolveStatusBarHeightPx(),
-                            (dm.heightPixels - tabH - dp(40f).roundToInt()).coerceAtLeast(0)
-                        )
-                        lastExpandedY = lp.y
-                        dockedOnLeft = event.rawX < dm.widthPixels / 2f
-                        lp.x = if (dockedOnLeft) 0 else (dm.widthPixels - tabW).coerceAtLeast(0)
-                        runCatching { wm.updateViewLayout(tab, lp) }
-                        val nowOver = isOverTrashZone(event.rawY)
-                        if (nowOver != overTrash) {
-                            overTrash = nowOver
-                            highlightTrashView(nowOver)
+                        val nowOver = isOverDismissMagnet(event.rawX, event.rawY)
+                        if (nowOver != overMagnet) {
+                            overMagnet = nowOver
+                            dismissTarget?.setActive(nowOver)
+                            if (nowOver) {
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
                         }
+                        if (nowOver) {
+                            val (cx, cy) = dismissCenter()
+                            lp.x = (cx - size / 2f).roundToInt()
+                            lp.y = (cy - size / 2f).roundToInt()
+                        } else {
+                            lp.x = (startX + dx).coerceIn(-tuckPx, dm.widthPixels - size + tuckPx)
+                            lp.y = (startY + dy).coerceIn(safeTop, safeBottom)
+                            lastBubbleY = lp.y
+                        }
+                        runCatching { wm.updateViewLayout(bubble, lp) }
                     }
                     true
                 }
 
-                MotionEvent.ACTION_UP -> {
-                    removeTrashView()
-                    if (overTrash) {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    velocityTracker?.computeCurrentVelocity(1000)
+                    val vx = velocityTracker?.xVelocity ?: 0f
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                    removeDismissTarget()
+
+                    if (event.actionMasked == MotionEvent.ACTION_UP && overMagnet) {
+                        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         closeAndDisableSetting()
-                    } else if (!dragging) {
-                        // Tap edge pill -> expand back to live PiP preview
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP && !dragging) {
                         minimized = false
                         removePipViewOnly()
                         showExpandedCard(wm, info)
+                    } else {
+                        val centerX = lp.x + size / 2f
+                        dockedOnLeft = when {
+                            vx < -700f -> true
+                            vx > 700f -> false
+                            else -> centerX < dm.widthPixels / 2f
+                        }
+                        val targetX = if (dockedOnLeft) -tuckPx else (dm.widthPixels - size + tuckPx)
+                        val targetY = lp.y.coerceIn(safeTop, safeBottom)
+                        lastBubbleY = targetY
+                        animatePosition(bubble, lp, targetX, targetY, overshoot = true, durationMs = 280L)
                     }
-                    true
-                }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    removeTrashView()
                     true
                 }
 
@@ -399,109 +528,122 @@ class VirtualDisplayPipManager(
         }
 
         runCatching {
-            wm.addView(tab, lp)
-            pipContainer = tab
+            wm.addView(bubble, lp)
+            pipContainer = bubble
             pipParams = lp
             currentInfo = info
             attached = true
+            bubble.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(220L)
+                .setInterpolator(OvershootInterpolator(1.3f))
+                .start()
         }
     }
 
+    /**
+     * Material 3 tonal floating preview card with live SurfaceView, crisp stroke icons,
+     * dedicated "接管" tonal pill, edge-dock minimize, and magnetic trash dismiss.
+     */
     @SuppressLint("ClickableViewAccessibility")
     private fun showExpandedCard(wm: WindowManager, info: VirtualDisplayInfo) {
+        val dm = appContext.resources.displayMetrics
+        val pal = currentPalette()
         val ratio = (info.width.toFloat() / info.height.coerceAtLeast(1).toFloat()).coerceIn(0.42f, 2.2f)
         val isLandscape = ratio > 1.05f
         val previewW: Int
         val previewH: Int
         if (isLandscape) {
-            previewW = dp(196f).roundToInt()
-            previewH = (previewW / ratio).roundToInt().coerceIn(dp(96f).roundToInt(), dp(156f).roundToInt())
+            previewW = dp(212f).roundToInt()
+            previewH = (previewW / ratio).roundToInt().coerceIn(dp(104f).roundToInt(), dp(164f).roundToInt())
         } else {
-            val maxH = dp(224f).roundToInt()
-            val targetW = dp(120f).roundToInt()
+            val maxH = dp(232f).roundToInt()
+            val targetW = dp(128f).roundToInt()
             val derivedH = (targetW / ratio).roundToInt()
             if (derivedH > maxH) {
                 previewH = maxH
-                previewW = (maxH * ratio).roundToInt().coerceAtLeast(dp(88f).roundToInt())
+                previewW = (maxH * ratio).roundToInt().coerceAtLeast(dp(96f).roundToInt())
             } else {
                 previewW = targetW
-                previewH = derivedH.coerceAtLeast(dp(120f).roundToInt())
+                previewH = derivedH.coerceAtLeast(dp(132f).roundToInt())
             }
         }
 
-        val borderPad = dp(4f).roundToInt()
+        val pad = dp(6f).roundToInt()
+        val cardOuterW = previewW + pad * 2
+        val cardApproxH = previewH + dp(40f).roundToInt()
+        val marginH = dp(12f).roundToInt()
+        val safeTop = resolveStatusBarHeightPx() + dp(10f).roundToInt()
+        val safeBottom = (dm.heightPixels - resolveNavBarHeightPx() - cardApproxH - dp(12f).roundToInt()).coerceAtLeast(safeTop)
+
         val card = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(16f)
-                setColor(Color.parseColor("#EC141923"))
-                setStroke(dp(1.2f).roundToInt().coerceAtLeast(1), Color.parseColor("#887DD3FC"))
+                cornerRadius = dp(22f)
+                setColor(pal.surface)
+                setStroke(dp(1f).roundToInt().coerceAtLeast(1), pal.outline)
             }
-            elevation = dp(10f)
-            setPadding(borderPad, dp(4f).roundToInt(), borderPad, borderPad)
+            elevation = dp(12f)
+            setPadding(pad, dp(6f).roundToInt(), pad, pad)
+            alpha = 0f
+            scaleX = 0.88f
+            scaleY = 0.88f
         }
 
-        // Compact header bar: cyan live dot + display title (opens without takeover) + minimize button
+        // Clean M3 header bar: live dot + display name (tap = view only) + vector minimize icon
         val header = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6f).roundToInt(), dp(2f).roundToInt(), dp(2f).roundToInt(), dp(4f).roundToInt())
+            setPadding(dp(6f).roundToInt(), 0, dp(2f).roundToInt(), dp(6f).roundToInt())
         }
 
         val dot = View(appContext).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#38BDF8"))
+                setColor(pal.primary)
             }
         }
-        header.addView(
-            dot,
-            LinearLayout.LayoutParams(dp(6f).roundToInt(), dp(6f).roundToInt()).apply {
-                marginEnd = dp(5f).roundToInt()
-            }
-        )
+        header.addView(dot, LinearLayout.LayoutParams(dp(7f).roundToInt(), dp(7f).roundToInt()).apply {
+            marginEnd = dp(6f).roundToInt()
+        })
 
         val title = TextView(appContext).apply {
             text = "${info.name.ifBlank { "VD" }} #${info.displayId}"
-            setTextColor(Color.parseColor("#F1F5F9"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(pal.onSurface)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            paint.isFakeBoldText = true
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        header.addView(
-            title,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
+        header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-        val minimizeBtn = TextView(appContext).apply {
-            text = "—"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            gravity = Gravity.CENTER
+        val minBtn = MinimizeIconView(appContext, pal.onSurfaceVariant).apply {
+            contentDescription = "最小化为气泡"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(pal.surfaceVariant)
+            }
             setOnClickListener {
-                dockToEdge(wm, info, toLeft = dockedOnLeft)
+                it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                dockToBubble(wm, info, toLeft = dockedOnLeft)
             }
         }
-        header.addView(
-            minimizeBtn,
-            LinearLayout.LayoutParams(dp(26f).roundToInt(), dp(22f).roundToInt())
-        )
-        card.addView(
-            header,
-            LinearLayout.LayoutParams(previewW, LinearLayout.LayoutParams.WRAP_CONTENT)
-        )
+        header.addView(minBtn, LinearLayout.LayoutParams(dp(24f).roundToInt(), dp(24f).roundToInt()))
+        card.addView(header, LinearLayout.LayoutParams(previewW, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        // Rounded live SurfaceView preview container
+        // Rounded M3 inner preview viewport
         val previewFrame = FrameLayout(appContext).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(12f)
+                cornerRadius = dp(16f)
                 setColor(Color.BLACK)
             }
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(12f))
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(16f))
                 }
             }
             clipToOutline = true
@@ -543,141 +685,144 @@ class VirtualDisplayPipManager(
         }
         previewFrame.addView(
             surfaceView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         )
 
-        // Dedicated "接管" pill at bottom of preview -> ONLY this opens WITH takeover!
-        val takeoverBadge = TextView(appContext).apply {
+        // Dedicated M3 tonal pill "接管" -> ONLY this opens WITH takeover!
+        val takeoverPill = TextView(appContext).apply {
             text = "接管"
-            setTextColor(Color.parseColor("#0F172A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setPadding(dp(12f).roundToInt(), dp(3.5f).roundToInt(), dp(12f).roundToInt(), dp(3.5f).roundToInt())
+            setTextColor(pal.onPrimaryContainer)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            paint.isFakeBoldText = true
+            setPadding(dp(14f).roundToInt(), dp(5f).roundToInt(), dp(14f).roundToInt(), dp(5f).roundToInt())
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(999f)
-                setColor(Color.parseColor("#E6BAE6FD"))
+                setColor(pal.primaryContainer)
             }
+            elevation = dp(4f)
             setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 openFullscreen(info.displayId, autoTakeover = true)
             }
         }
         previewFrame.addView(
-            takeoverBadge,
+            takeoverPill,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply {
-                bottomMargin = dp(6f).roundToInt()
+                bottomMargin = dp(8f).roundToInt()
             }
         )
 
         card.addView(previewFrame, LinearLayout.LayoutParams(previewW, previewH))
 
-        val dm = appContext.resources.displayMetrics
-        val cardOuterW = previewW + borderPad * 2
-        val defaultX = (dm.widthPixels - cardOuterW - dp(14f).roundToInt()).coerceAtLeast(0)
-        val defaultY = resolveStatusBarHeightPx() + dp(72f).roundToInt()
-
+        val defaultX = (dm.widthPixels - cardOuterW - marginH).coerceAtLeast(marginH)
+        val defaultY = safeTop + dp(60f).roundToInt()
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = (if (lastExpandedX >= 0) lastExpandedX else defaultX)
-                .coerceIn(0, (dm.widthPixels - cardOuterW).coerceAtLeast(0))
-            y = (if (lastExpandedY >= 0) lastExpandedY else defaultY)
-                .coerceIn(resolveStatusBarHeightPx(), (dm.heightPixels - previewH - dp(40f).roundToInt()).coerceAtLeast(0))
+                .coerceIn(marginH, (dm.widthPixels - cardOuterW - marginH).coerceAtLeast(marginH))
+            y = (if (lastExpandedY >= 0) lastExpandedY else defaultY).coerceIn(safeTop, safeBottom)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
 
-        // Drag + edge-minimize + trash-to-close + tap-to-view (NO takeover)
         val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
-        val edgeSnapThresholdPx = dp(22f)
+        val dockEdgeMarginPx = dp(24f)
         var downRawX = 0f
         var downRawY = 0f
         var startX = 0
         var startY = 0
         var dragging = false
-        var overTrash = false
+        var overMagnet = false
+        var velocityTracker: VelocityTracker? = null
 
-        val dragAndViewListener = View.OnTouchListener { _, event ->
+        val dragAndViewListener = View.OnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    activeAnim?.cancel()
                     downRawX = event.rawX
                     downRawY = event.rawY
                     startX = lp.x
                     startY = lp.y
                     dragging = false
-                    overTrash = false
+                    overMagnet = false
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
                     true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(event)
                     val dx = (event.rawX - downRawX).roundToInt()
                     val dy = (event.rawY - downRawY).roundToInt()
                     if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         dragging = true
-                        ensureTrashView()
+                        card.animate().scaleX(0.97f).scaleY(0.97f).setDuration(110).start()
+                        ensureDismissTarget()
                     }
                     if (dragging && attached && pipContainer != null) {
-                        lp.x = (startX + dx).coerceIn(
-                            -(cardOuterW / 3),
-                            (dm.widthPixels - cardOuterW + cardOuterW / 3).coerceAtLeast(0)
-                        )
-                        lp.y = (startY + dy).coerceIn(
-                            resolveStatusBarHeightPx(),
-                            (dm.heightPixels - previewH - dp(40f).roundToInt()).coerceAtLeast(0)
-                        )
+                        val nowOver = isOverDismissMagnet(event.rawX, event.rawY)
+                        if (nowOver != overMagnet) {
+                            overMagnet = nowOver
+                            dismissTarget?.setActive(nowOver)
+                            if (nowOver) {
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                        }
+                        lp.x = (startX + dx).coerceIn(-(cardOuterW / 2), (dm.widthPixels - cardOuterW / 2).coerceAtLeast(0))
+                        lp.y = (startY + dy).coerceIn(safeTop, (dm.heightPixels - dp(80f).roundToInt()).coerceAtLeast(safeTop))
                         lastExpandedY = lp.y
                         runCatching { wm.updateViewLayout(card, lp) }
-                        val nowOver = isOverTrashZone(event.rawY)
-                        if (nowOver != overTrash) {
-                            overTrash = nowOver
-                            highlightTrashView(nowOver)
-                        }
                     }
                     true
                 }
 
-                MotionEvent.ACTION_UP -> {
-                    removeTrashView()
-                    if (overTrash) {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    velocityTracker?.computeCurrentVelocity(1000)
+                    val vx = velocityTracker?.xVelocity ?: 0f
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+                    card.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                    removeDismissTarget()
+
+                    if (event.actionMasked == MotionEvent.ACTION_UP && overMagnet) {
+                        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         closeAndDisableSetting()
-                    } else if (!dragging) {
-                        // Tapping preview or title opens DisplayScreen WITHOUT taking over
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP && !dragging) {
+                        // Tapping title or preview opens DisplayScreen view-only (NO takeover)
                         openFullscreen(info.displayId, autoTakeover = false)
                     } else {
-                        val nearLeft = lp.x < -edgeSnapThresholdPx || event.rawX < edgeSnapThresholdPx
-                        val nearRight = lp.x > dm.widthPixels - cardOuterW + edgeSnapThresholdPx ||
-                            event.rawX > dm.widthPixels - edgeSnapThresholdPx
-                        if (nearLeft) {
-                            dockToEdge(wm, info, toLeft = true)
-                        } else if (nearRight) {
-                            dockToEdge(wm, info, toLeft = false)
-                        } else {
-                            // Snap safely inside screen bounds
-                            lp.x = lp.x.coerceIn(0, (dm.widthPixels - cardOuterW).coerceAtLeast(0))
-                            lastExpandedX = lp.x
-                            dockedOnLeft = (lp.x + cardOuterW / 2) < dm.widthPixels / 2
-                            runCatching { wm.updateViewLayout(card, lp) }
+                        val flungLeft = vx < -1100f || lp.x < -dockEdgeMarginPx
+                        val flungRight = vx > 1100f || lp.x > dm.widthPixels - cardOuterW + dockEdgeMarginPx
+                        when {
+                            flungLeft -> dockToBubble(wm, info, toLeft = true)
+                            flungRight -> dockToBubble(wm, info, toLeft = false)
+                            else -> {
+                                val minX = marginH
+                                val maxX = (dm.widthPixels - cardOuterW - marginH).coerceAtLeast(marginH)
+                                val snapX = if ((lp.x + cardOuterW / 2) < dm.widthPixels / 2) minX else maxX
+                                val snapY = lp.y.coerceIn(safeTop, safeBottom)
+                                lastExpandedX = snapX
+                                lastExpandedY = snapY
+                                dockedOnLeft = snapX == minX
+                                animatePosition(card, lp, snapX, snapY, overshoot = true, durationMs = 260L)
+                            }
                         }
                     }
-                    true
-                }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    removeTrashView()
                     true
                 }
 
@@ -694,18 +839,26 @@ class VirtualDisplayPipManager(
             pipParams = lp
             currentInfo = info
             attached = true
+            card.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(220L)
+                .setInterpolator(DecelerateInterpolator(2.0f))
+                .start()
         }
     }
 
-    private fun dockToEdge(wm: WindowManager, info: VirtualDisplayInfo, toLeft: Boolean) {
+    private fun dockToBubble(wm: WindowManager, info: VirtualDisplayInfo, toLeft: Boolean) {
         dockedOnLeft = toLeft
         minimized = true
+        lastBubbleY = lastExpandedY
         val prevId = currentInfo?.displayId
         removePipViewOnly()
         if (prevId != null && fullscreenPreviewDisplayId != prevId) {
             shizukuManager.detachPreviewSurface(prevId)
         }
-        showMinimizedTab(wm, info)
+        showCollapsedBubble(wm, info)
     }
 
     private fun openFullscreen(displayId: Int, autoTakeover: Boolean) {
@@ -728,13 +881,88 @@ class VirtualDisplayPipManager(
 
     private fun resolveStatusBarHeightPx(): Int {
         val resId = appContext.resources.getIdentifier("status_bar_height", "dimen", "android")
-        return if (resId > 0) {
-            appContext.resources.getDimensionPixelSize(resId)
-        } else {
-            dp(28f).roundToInt()
-        }
+        return if (resId > 0) appContext.resources.getDimensionPixelSize(resId) else dp(28f).roundToInt()
+    }
+
+    private fun resolveNavBarHeightPx(): Int {
+        val resId = appContext.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        return if (resId > 0) appContext.resources.getDimensionPixelSize(resId) else dp(24f).roundToInt()
     }
 
     private fun dp(value: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, appContext.resources.displayMetrics)
+
+    /**
+     * Crisp vector minimize dash icon inside the header circular button.
+     */
+    private class MinimizeIconView(context: Context, color: Int) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 1.8f, resources.displayMetrics)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val half = width * 0.22f
+            canvas.drawLine(cx - half, cy, cx + half, cy, paint)
+        }
+    }
+
+    /**
+     * Native Android Bubbles-style circular dismiss target with magnetic active state & crisp drawn X.
+     */
+    private class DismissCircleView(
+        context: Context,
+        private val idleBg: Int,
+        private val idleFg: Int,
+        private val activeBg: Int,
+        private val activeFg: Int
+    ) : View(context) {
+        private var active = false
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = idleBg }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = idleFg
+            alpha = 64
+            strokeWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 1.2f, resources.displayMetrics)
+        }
+        private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = idleFg
+            strokeWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 2.2f, resources.displayMetrics)
+        }
+
+        fun setActive(isActive: Boolean) {
+            if (active == isActive) return
+            active = isActive
+            bgPaint.color = if (active) activeBg else idleBg
+            iconPaint.color = if (active) activeFg else idleFg
+            strokePaint.color = if (active) activeFg else idleFg
+            strokePaint.alpha = if (active) 140 else 64
+            animate()
+                .scaleX(if (active) 1.18f else 1f)
+                .scaleY(if (active) 1.18f else 1f)
+                .setDuration(150L)
+                .setInterpolator(OvershootInterpolator(1.6f))
+                .start()
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = (minOf(width, height) / 2f) - strokePaint.strokeWidth
+            canvas.drawCircle(cx, cy, r, bgPaint)
+            canvas.drawCircle(cx, cy, r, strokePaint)
+            val d = r * 0.34f
+            canvas.drawLine(cx - d, cy - d, cx + d, cy + d, iconPaint)
+            canvas.drawLine(cx + d, cy - d, cx - d, cy + d, iconPaint)
+        }
+    }
 }
